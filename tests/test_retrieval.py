@@ -5,8 +5,9 @@ import pytest
 
 from factcheck.module.app.text import parse_body
 from factcheck.module.cite.annotate import annotate
+from factcheck.module.cite.probe import NoLLM, score_plan
 from factcheck.module.cite.retrieval import RetrievalVerifier, merge_ranges
-from factcheck.module.models import Label, Reference
+from factcheck.module.models import GoldCitation, GoldSentence, Label, Reference
 from factcheck.module.utils.llm import LLMTransportError
 from tests.fakes import FakeClient
 
@@ -150,3 +151,41 @@ def test_top_refs_judges_each_sentence_only_against_its_closest_reference():
     assert by_ref["merchants"].label is Label.SUPPORTED
     assert by_ref["weather"].label is Label.NOT_ENOUGH_INFO
     assert len([p for p in prompts if "<statements>" in p]) == 1  # the other pair was never judged
+
+
+def test_judgements_record_what_the_judge_was_shown():
+    verifier = RetrievalVerifier(FakeClient(_llm([])), FakeEmbedder(), top_k=1, top_refs=1)
+    refs = [Reference(id="weather", text=FILLER), Reference(id="merchants", text=SOURCE)]
+    annotation = annotate("merchants customers brand。", refs, verifier)
+    by_ref = {j.ref_id: j for j in annotation.blocks[0].results[0].judgements}
+    assert by_ref["weather"].shown == []  # pruned by top_refs before any LLM call
+    shown = by_ref["merchants"].shown
+    span = by_ref["merchants"].span
+    assert shown and span and any(a <= span[0] and span[1] <= b for a, b in shown)
+    assert annotation.meta.elapsed_s is not None
+
+
+def test_plan_shows_selection_without_calling_the_llm():
+    refs = [Reference(id="weather", text=FILLER), Reference(id="merchants", text=SOURCE)]
+    verifier = RetrievalVerifier(NoLLM(), FakeEmbedder(), top_k=1, top_refs=1)
+    sentences = _sentences()
+    plans, errors = verifier.plan(sentences, refs)
+    assert errors == []
+    assert ("p1s1", "merchants") in plans and ("p1s1", "weather") not in plans
+
+    start = SOURCE.index(TARGET)
+    golden = {
+        "p1s1": GoldSentence(
+            id="p1s1",
+            label="full",
+            single_passage_full=True,
+            citations=[
+                GoldCitation(
+                    ref="merchants", quote=TARGET, span=(start, start + len(TARGET)), alone=True
+                )
+            ],
+        )
+    }
+    result = score_plan(plans, sentences, refs, golden)
+    assert (result.gold_passages, result.kept, result.shown) == (1, 1, 1)
+    assert result.pairs == 2  # one per sentence, after top_refs=1

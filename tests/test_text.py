@@ -116,3 +116,73 @@ def test_paragraph_text_before_a_heading_is_kept_as_paragraph():
 def test_locate_quote_rejects_ambiguous_match():
     source = "the quick brown fox jumps. other words here. the quick brown fox jumps."
     assert locate_quote("the quick brown fox jumps", source) is None
+
+
+def test_fuzzy_locate_finds_a_quote_with_a_word_changed():
+    from factcheck.module.app.text import locate_quote_fuzzy
+
+    source = (
+        "intro filler words here. "
+        * 20
+        + "East Coast money has one rule and the rule is simple, do not lose my money, "
+        "that is what the lenders care about most. " + "outro filler text there. " * 20
+    )
+    quote = (
+        "East Coast money has one rule and the rule is simple, never lose my money, "
+        "that is what the lenders care about"
+    )
+    span = locate_quote_fuzzy(quote, source)
+    assert span is not None
+    assert source[span[0] : span[1]].startswith("East Coast money has one rule")
+    assert "lenders care about" in source[span[0] : span[1] + 12]
+
+
+def test_fuzzy_locate_refuses_paraphrase_and_ambiguity():
+    from factcheck.module.app.text import locate_quote_fuzzy
+
+    source = "we came from the capital markets and what mattered to us was structure. " * 1
+    assert (
+        locate_quote_fuzzy(
+            "he thinks about options and alternatives in every decision he makes", source
+        )
+        is None
+    )
+    twice = ("one rule only: do not lose the money of the lenders, ever. " + "pad " * 80) * 2
+    assert (
+        locate_quote_fuzzy("one rule only: do not lose the money of the lenders, never.", twice)
+        is None
+    )
+
+
+def test_missing_figures_matches_units_and_flags_different_numbers():
+    from factcheck.module.app.text import missing_figures
+
+    # same amount in another unit or notation
+    assert missing_figures("已收錄超過 10 億件商品", "over a billion products") == []
+    assert missing_figures("約 1,040 億美元", "revenue backlog of $104 billion") == []
+    assert missing_figures("成長 246%", "up 246% year-over-year") == []
+    # a different figure (1,037 億 is not 104.2 billion) and one that is not there at all
+    assert missing_figures("RPO 約 1,037 億美元", "a $104.2 billion revenue backlog") == [
+        "103,700,000,000"
+    ]
+    assert missing_figures("下單比例高約 49%", "that is 2.5 times more than search") == ["49%"]
+    # years and small counts are not checked, a statement without figures never fails
+    assert missing_figures("2026 年 9 月有 3 家公司", "in the second quarter, three firms") == []
+    assert missing_figures("面對同一項技術", "anything") == []
+
+
+def test_missing_figures_handles_unspaced_chinese_and_percent_word() -> None:
+    from factcheck.module.app.text import missing_figures
+
+    assert (
+        missing_figures("營收達1,037億元，成長25%", "revenue was $103.7 billion, up 25 percent")
+        == []
+    )
+    assert missing_figures("成長25%", "up 30 percent") == ["25%"]
+
+
+def test_missing_figures_compound_magnitudes() -> None:
+    from factcheck.module.app.text import missing_figures
+
+    assert missing_figures("市值達 1.5 兆美元", "a market cap of $1.5 trillion") == []
+    assert missing_figures("約 3 千萬人", "about 30 million people") == []

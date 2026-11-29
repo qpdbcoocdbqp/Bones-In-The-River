@@ -5,10 +5,13 @@ import json
 from pathlib import Path
 from typing import get_args
 
+from factcheck.module.app.text import locate_quote
 from factcheck.module.models import (
     Annotation,
+    GoldCitation,
     GoldLevel,
     GoldRow,
+    GoldSentence,
     ManualRef,
     Reference,
     RefResult,
@@ -44,9 +47,17 @@ def load_body(path: Path) -> str:
 
 def load_references(directory: Path) -> list[Reference]:
     """Each .txt / .md in the folder is one reference; the file name (without extension) is its id;
-    sorted by name."""
+    sorted by name. The title comes from the sources.json next to the folder, if any."""
     files = sorted(p for p in directory.iterdir() if p.suffix.lower() in REFERENCE_SUFFIXES)
-    references = [Reference(id=p.stem, text=p.read_text(encoding="utf-8")) for p in files]
+    sources = load_sources(directory)
+    references = [
+        Reference(
+            id=p.stem,
+            text=p.read_text(encoding="utf-8"),
+            title=sources[p.stem].title if p.stem in sources else "",
+        )
+        for p in files
+    ]
     references = [r for r in references if r.text.strip()]
     if not references:
         raise FileNotFoundError(f"No usable .txt / .md references in {directory}")
@@ -149,6 +160,16 @@ def write_label_sheet(rows: list[dict[str, str]], path: Path) -> None:
         writer.writerows(rows)
 
 
+def write_errors(rows: list[dict[str, str]], path: Path) -> None:
+    """errors.csv of `eval --golden`: one row per misjudged sentence, for reading by hand."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding=SHEET_ENCODING, newline="") as f:
+        if rows:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+
+
 def read_gold(path: Path) -> dict[str, GoldRow]:
     """Read the label sheet. Rows with an empty `gold` column are treated as unlabeled and skipped;
     when gold is full / partial, `gold_refs` (reference ids separated by ;) must not be empty."""
@@ -178,3 +199,32 @@ def read_gold(path: Path) -> dict[str, GoldRow]:
                 {"sentence_id": sentence_id, "level": level, "refs": refs}
             )
     return gold
+
+
+def read_golden(path: Path, refs_dir: Path) -> dict[str, GoldSentence]:
+    """golden.json with each quote located in its reference (refs_dir/<ref>.md|.txt), so system
+    quotes can be compared by character range. A quote that cannot be located keeps span None."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    texts = {r.id: r.text for r in load_references(refs_dir)}
+    golden: dict[str, GoldSentence] = {}
+    for row in data["sentences"]:
+        citations = []
+        for c in row.get("citations") or []:
+            if c["ref"] not in texts:
+                raise ValueError(f"{path.name} {row['id']}: reference {c['ref']} not in {refs_dir}")
+            citations.append(
+                GoldCitation(
+                    ref=c["ref"],
+                    quote=c["quote"],
+                    span=locate_quote(c["quote"], texts[c["ref"]]),
+                    alone=bool(c.get("alone")),
+                )
+            )
+        golden[row["id"]] = GoldSentence(
+            id=row["id"],
+            label=row["label"],
+            single_passage_full=bool(row.get("single_passage_full")),
+            citations=citations,
+            note=row.get("note", ""),
+        )
+    return golden

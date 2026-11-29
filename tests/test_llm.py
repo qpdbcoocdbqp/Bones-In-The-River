@@ -104,7 +104,7 @@ def test_transport_errors_are_not_retried():
         def __init__(self) -> None:
             self.calls = 0
 
-        def complete(self, prompt: str, system: str | None = None) -> str:
+        def complete(self, prompt: str, system: str | None = None, schema=None) -> str:
             self.calls += 1
             raise LLMTransportError("401")
 

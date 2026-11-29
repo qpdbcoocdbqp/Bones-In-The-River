@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import re
 import unicodedata
 from collections.abc import Iterator
@@ -56,9 +57,15 @@ def parse_body(body: str) -> list[Block]:
             blocks.append(Block(kind="verbatim", text=text))
             continue
         paragraph_no += 1
+        parts = split_sentences(text)
         sentences = [
-            Sentence(id=f"p{paragraph_no}s{n}", text=s, claim=plain(s))
-            for n, s in enumerate(split_sentences(text), start=1)
+            Sentence(
+                id=f"p{paragraph_no}s{n}",
+                text=s,
+                claim=plain(s),
+                context=plain(parts[n - 2]) if n > 1 else "",
+            )
+            for n, s in enumerate(parts, start=1)
         ]
         blocks.append(Block(kind="paragraph", text=text, sentences=sentences))
     return blocks
@@ -146,6 +153,55 @@ def _fold(text: str) -> tuple[str, tuple[int, ...]]:
     return "".join(chars), tuple(index)
 
 
+def appears_in(fragment: str, text: str, min_chars: int = 6) -> bool:
+    """Whether `fragment` occurs in `text`, ignoring case, punctuation and whitespace. A fragment
+    shorter than `min_chars` (normalized) proves nothing and never counts."""
+    folded = _fold(fragment)[0]
+    return len(folded) >= min_chars and folded in _fold(text)[0]
+
+
+_GRAM = 12  # characters of a normalized quote used as an anchor
+_DRIFT = 15  # anchors whose offsets differ by at most this much belong to the same passage
+
+
+def locate_quote_fuzzy(quote: str, text: str, min_share: float = 0.6) -> tuple[int, int] | None:
+    """Where a quote that is NOT verbatim (a word dropped or changed, a stutter smoothed away) most
+    likely comes from: every 12-character piece of the quote votes for the place it occurs in
+    `text`; the densest place wins if at least `min_share` of the pieces agree on it and no
+    other place does. Returns the range in the original text (so the caller can quote the source's
+    own words), or None if the quote has no single clear origin."""
+    folded_quote, _ = _fold(quote)
+    folded_text, index = _fold(text)
+    if len(folded_quote) < max(MIN_QUOTE_CHARS, 2 * _GRAM):
+        return None
+    positions: dict[str, list[int]] = {}
+    for i in range(len(folded_text) - _GRAM + 1):
+        positions.setdefault(folded_text[i : i + _GRAM], []).append(i)
+    pairs: list[tuple[int, int]] = []  # (text position - quote position, text position)
+    anchors = len(folded_quote) - _GRAM + 1
+    for q in range(anchors):
+        pairs.extend((t - q, t) for t in positions.get(folded_quote[q : q + _GRAM], ()))
+    if not pairs:
+        return None
+    pairs.sort()
+    clusters: list[list[int]] = [
+        [pairs[0][1]]
+    ]  # text positions of anchors on (nearly) one diagonal
+    for (previous, _), (diagonal, t) in itertools.pairwise(pairs):
+        if diagonal - previous > _DRIFT:
+            clusters.append([])
+        clusters[-1].append(t)
+    clusters.sort(key=len, reverse=True)
+    if len(clusters[0]) < min_share * anchors:
+        return None
+    if len(clusters) > 1 and len(clusters[1]) >= min_share * anchors:
+        return None  # the same words occur in two places: cannot tell which one was meant
+    start, end = min(clusters[0]), max(clusters[0]) + _GRAM
+    if end - start > 1.6 * len(folded_quote) + _DRIFT:
+        return None
+    return index[start], index[end - 1] + 1
+
+
 def locate_quote(quote: str, text: str) -> tuple[int, int] | None:
     """Find the quote in text (ignoring case, punctuation, whitespace differences) and return the
     character range in the original.
@@ -160,3 +216,67 @@ def locate_quote(quote: str, text: str) -> tuple[int, int] | None:
     if pos < 0 or folded_text.find(folded_quote, pos + 1) >= 0:
         return None
     return index[pos], index[pos + len(folded_quote) - 1] + 1
+
+
+# --- numbers: a figure in a statement has to be in its quote (LABELING.md: "every number") ---
+
+_MAGNITUDE = {
+    "萬億": 1e12,
+    "千萬": 1e7,
+    "百萬": 1e6,
+    "兆": 1e12,
+    "億": 1e8,
+    "萬": 1e4,
+    "千": 1e3,
+    "trillion": 1e12,
+    "billion": 1e9,
+    "million": 1e6,
+    "thousand": 1e3,
+    "bn": 1e9,
+}
+_WORD_NUMBER = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "ten": 10}
+_NUMBER = re.compile(
+    r"(?<![A-Za-z0-9_.,])(\d[\d,]*(?:\.\d+)?)\s*(%|％|percent\b|萬億|千萬|百萬|兆|億|萬|千|trillion|billion|million|thousand|bn)?",
+    re.IGNORECASE,
+)
+_WORD_QUANTITY = re.compile(
+    r"\b(a|an|one|two|three|four|five|ten)\s+(trillion|billion|million|thousand)\b",
+    re.IGNORECASE,
+)
+_NUMBER_TOLERANCE = 0.001  # 1,037 億 and 1,042 億 are different figures
+
+
+def _figures(text: str) -> set[tuple[bool, float]]:
+    """(is a percentage, value) of every figure worth checking: percentages, amounts with a
+    magnitude word (億, billion, ...), and plain numbers that are not years or small counts."""
+    found: set[tuple[bool, float]] = set()
+    for match in _NUMBER.finditer(text):
+        digits, unit = match.group(1), (match.group(2) or "").lower()
+        value = float(digits.replace(",", ""))
+        if unit in ("%", "％", "percent"):
+            found.add((True, value))
+        elif unit:
+            found.add((False, value * _MAGNITUDE[unit]))
+        elif "," in digits or "." in digits or value >= 1000:
+            if "," not in digits and "." not in digits and 1900 <= value <= 2099:
+                continue  # a year: the document's own date is implied
+            found.add((False, value))
+    for match in _WORD_QUANTITY.finditer(text):
+        found.add(
+            (False, _WORD_NUMBER[match.group(1).lower()] * _MAGNITUDE[match.group(2).lower()])
+        )
+    return found
+
+
+def missing_figures(statement: str, quote: str) -> list[str]:
+    """Figures of the statement that no figure of the quote matches (within 0.1%)."""
+    available = _figures(quote)
+    missing: list[str] = []
+    for is_percent, value in sorted(_figures(statement)):
+        if not any(
+            p == is_percent and abs(v - value) <= _NUMBER_TOLERANCE * max(abs(value), 1e-9)
+            for p, v in available
+        ):
+            shown = f"{value:,.0f}" if value >= 1000 else f"{value:g}"
+            missing.append(f"{shown}{'%' if is_percent else ''}")
+    return missing

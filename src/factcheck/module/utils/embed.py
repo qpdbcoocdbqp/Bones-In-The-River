@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
 
 import httpx
+import numpy as np
 
+from .cache import DiskCache, cache_key
 from .llm import LLMError, LLMTransportError
 
 
@@ -91,6 +94,7 @@ class OpenAICompatEmbedder:
         timeout: float = 300.0,
         base_url: str | None = None,
         api_key: str | None = None,
+        cache: DiskCache | None = None,
     ) -> None:
         from openai import OpenAI
 
@@ -110,13 +114,39 @@ class OpenAICompatEmbedder:
         self._query_prefix = _setting("EMBED_QUERY_PREFIX", env_file, default_query)
         self._doc_prefix = _setting("EMBED_DOC_PREFIX", env_file, default_doc)
         self._batch_size = batch_size
+        self._cache = cache
+        # what makes vectors comparable: another model or prefix means a different vector space
+        self.fingerprint = f"{name}|{self._query_prefix}|{self._doc_prefix}"
+        self.requests = 0  # embedding requests sent to the server
+        self.cache_hits = 0  # texts answered from the cache
         self._client = OpenAI(base_url=base_url, api_key=api_key, timeout=timeout)
 
     def embed(self, texts: Sequence[str], *, query: bool = False) -> list[list[float]]:
+        """The cache key is the text as sent, prefix included, so changing EMBED_QUERY_PREFIX /
+        EMBED_DOC_PREFIX can never return a vector made with the old prefix. With a cache, every
+        vector goes through float32 (fresh ones too), so a cached rerun returns exactly what the
+        first run did."""
         prefix = self._query_prefix if query else self._doc_prefix
+        sent = [prefix + t for t in texts]
+        if self._cache is None:
+            return self._fetch(sent)
+        keys = [cache_key("embed", self.model, t) for t in sent]
+        found = self._cache.get_many(list(dict.fromkeys(keys)))
+        todo = list(dict.fromkeys(t for t, k in zip(sent, keys, strict=True) if k not in found))
+        fresh = {
+            cache_key("embed", self.model, t): np.asarray(v, dtype=np.float32).tobytes()
+            for t, v in zip(todo, self._fetch(todo), strict=True)
+        }
+        self._cache.put_many(fresh)
+        self.cache_hits += sum(k in found for k in keys)
+        found |= fresh
+        return [np.frombuffer(found[k], dtype=np.float32).tolist() for k in keys]
+
+    def _fetch(self, sent: Sequence[str]) -> list[list[float]]:
         vectors: list[list[float]] = []
-        for start in range(0, len(texts), self._batch_size):
-            batch = [prefix + t for t in texts[start : start + self._batch_size]]
+        for start in range(0, len(sent), self._batch_size):
+            batch = list(sent[start : start + self._batch_size])
+            self.requests += 1
             try:
                 response = self._client.embeddings.create(model=self.model, input=batch)
             except Exception as exc:  # same reasoning as OpenAICompatClient.complete
@@ -136,13 +166,37 @@ class HTTPReranker:
     """`POST {base_url}/rerank` with `{model, query, documents}` -> `{results: [{index,
     relevance_score}]}`, the Jina / Cohere shape that vLLM and llama.cpp servers also speak."""
 
-    def __init__(self, model: str, base_url: str, api_key: str, timeout: float = 120.0) -> None:
+    def __init__(
+        self,
+        model: str,
+        base_url: str,
+        api_key: str,
+        timeout: float = 120.0,
+        cache: DiskCache | None = None,
+    ) -> None:
         self.model = model
         self._url = base_url.rstrip("/") + "/rerank"
         self._headers = {"Authorization": f"Bearer {api_key}"}
         self._timeout = timeout
+        self._cache = cache
+        self.requests = 0
+        self.cache_hits = 0
 
     def rerank(self, query: str, documents: Sequence[str]) -> list[float]:
+        if self._cache is None:
+            return self._fetch(query, documents)
+        key = cache_key("rerank", self.model, query, list(documents))
+        if (hit := self._cache.get(key)) is not None:
+            self.cache_hits += 1
+            return [float("-inf") if x is None else float(x) for x in json.loads(hit)]
+        scores = self._fetch(query, documents)
+        # -inf (a document the server skipped) is not valid JSON; store it as null
+        stored = [None if x == float("-inf") else x for x in scores]
+        self._cache.put(key, json.dumps(stored).encode())
+        return scores
+
+    def _fetch(self, query: str, documents: Sequence[str]) -> list[float]:
+        self.requests += 1
         payload = {"model": self.model, "query": query, "documents": list(documents)}
         try:
             response = httpx.post(
@@ -162,6 +216,7 @@ def make_reranker(
     env_file: Path = Path(".env"),
     base_url: str | None = None,
     api_key: str | None = None,
+    cache: DiskCache | None = None,
 ) -> HTTPReranker | None:
     """A reranker from RERANK_MODEL / RERANK_BASE_URL / RERANK_API_KEY (the last two default to
     BASE_URL / API_KEY). None if no rerank model is configured."""
@@ -170,4 +225,4 @@ def make_reranker(
         return None
     if not base_url or not api_key:
         raise LLMError(f"Missing BASE_URL or API_KEY for the reranker (put them in {env_file})")
-    return HTTPReranker(name, base_url, api_key)
+    return HTTPReranker(name, base_url, api_key, cache=cache)

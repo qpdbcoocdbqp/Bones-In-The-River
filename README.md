@@ -60,14 +60,30 @@ PYTHONUTF8=1 PYTHONPATH=src python -m factcheck.cli mark \
 | `--embed-base-url`, `--embed-api-key` | With `--retrieve`: override `EMBED_BASE_URL` / `EMBED_API_KEY` |
 | `--rerank-base-url`, `--rerank-api-key` | With `--retrieve`: override `RERANK_BASE_URL` / `RERANK_API_KEY` |
 | `--max-chars` | Split a reference into chunks above this length (default 30000) |
-| `--batch-size` | Sentences per call (default 20) |
+| `--retrieve` / `--no-retrieve` | Default `--retrieve`: all references are cut into passages (`--passage-chars` 800, `--passage-overlap` 200) and embedded into one vector index saved in `<cache-dir>/index/` (not rebuilt while the references and embedding settings stay the same); each sentence is searched against it by cosine similarity (`--recall-k` 60 passages), and the LLM is asked once per (sentence, source that owns a recalled passage), seeing the best `--top-k` 16 passages plus `--pad` 200 characters of context. Needs `EMBED_MODEL`. `--no-retrieve` reads every reference in full instead (finds more, costs about 6x the tokens) |
+| `--batch-size` | With `--no-retrieve` only. Sentences per call (default 1: each sentence is asked alone, which finds more sources; it relies on the server caching the shared source prefix, otherwise use 5) |
 | `--retries` | Retry count |
+| `--thinking` | Let a model with a reasoning mode (e.g. gemma-4-it) think before answering. Off by default: much slower and many more output tokens. Answers are requested as JSON Schema (`response_format: json_schema`), so the server must support it or ignore it |
+| `--no-cache`, `--cache-dir` | LLM, embedding and rerank responses are cached in `out/.cache/` (sqlite) and reused when the same request comes again; `--no-cache` always asks the servers (e.g. to measure run-to-run variance). Delete the folder any time to start over |
+
+The run prints its cost (verifier calls, wall time, requests, cache hits, tokens); the same numbers are in `meta.elapsed_s` / `meta.usage` of `annotations.json`. A cache hit counts the tokens and latency of the original call.
 
 Exit codes: `0` ok, `1` some calls failed (results written but incomplete), `2` couldn't run (nothing written).
 
 ## Output
 - `out/.../annotated.md`: your article plus `[Source: id]` / `[Partial: id]` / `[No source]` after each paragraph. `[No source]` doesn't mean it's wrong.
 - `out/.../annotations.json`: per-sentence details.
+
+## Evaluate against a golden set
+```bash
+PYTHONUTF8=1 PYTHONPATH=src python -m factcheck.cli eval   --annotations out/shopify/annotations.json --golden examples/shopify/golden.json
+```
+Needs no LLM. Labels follow `golden.single.csv` (full = one passage alone supports the sentence). Besides precision / recall per source id it prints the strict score (source **and** passage right), the citation hit rate, quote overlap in characters, and for `--retrieve` runs how many gold passages the judge was shown. Each misjudged sentence goes to `errors.csv` (next to `annotations.json`, or `--errors`) with a category: `wrong_passage`, `wrong_source`, `false_positive`, `missed_retrieval`, `over_strict`, `missed_judgement`. `--gold <label sheet.csv>` still works for hand-filled sheets.
+
+To tune retrieval without the LLM, `probe` tries every combination of the comma-separated values and prints the share of golden quotes the judge would see and how much text it would read:
+```bash
+PYTHONUTF8=1 PYTHONPATH=src python -m factcheck.cli probe   --body examples/figma/body.md --refs examples/figma/refs --golden examples/figma/golden.json   --passage-chars 500,1000 --top-refs 1,2,all --top-k 1,3,5 --pad 100,300
+```
 
 ## Viewer
 A single-file HTML viewer for `annotated.md`, in [viewer/](viewer/). Needs Node.js.

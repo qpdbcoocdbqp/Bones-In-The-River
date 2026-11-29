@@ -1,14 +1,21 @@
 import json
+import re
 
 import pytest
 
 from factcheck.module.app.text import parse_body
+from factcheck.module.cite.prompts import build_judge_prompt, judge_schema
 from factcheck.module.cite.verifier import MAX_QUOTE_CHARS, LLMVerifier, pick_best
 from factcheck.module.models import Label, Reference
 from factcheck.module.utils.llm import LLMTransportError
 from tests.fakes import FakeClient
 
 SOURCE = "We never control the entry point. Merchants keep their own customers and brand."
+
+
+def _batch20(client, **kwargs):
+    """These tests script one reply per batch, so they ask about all sentences at once."""
+    return LLMVerifier(client, batch_size=20, **kwargs)
 
 
 def _sentences():
@@ -33,7 +40,7 @@ def test_supported_with_verified_quote_gets_span_in_reference():
             json.dumps({"verdict": "full", "missing": "無"}),
         ]
     )
-    result = LLMVerifier(client).verify(_sentences(), Reference(id="r1", text=SOURCE))
+    result = _batch20(client).verify(_sentences(), Reference(id="r1", text=SOURCE))
     judgement = result.judgements["p1s1"]
     assert judgement.label is Label.SUPPORTED
     assert judgement.span is not None
@@ -57,7 +64,7 @@ def test_quote_not_in_source_is_downgraded():
         ]
     )
     judgement = (
-        LLMVerifier(client).verify(_sentences(), Reference(id="r1", text=SOURCE)).judgements["p1s1"]
+        _batch20(client).verify(_sentences(), Reference(id="r1", text=SOURCE)).judgements["p1s1"]
     )
     assert judgement.label is Label.NOT_ENOUGH_INFO
     assert "quote check failed" in judgement.note
@@ -77,14 +84,14 @@ def test_unknown_sentence_id_is_reported_not_applied():
             )
         ]
     )
-    result = LLMVerifier(client).verify(_sentences(), Reference(id="r1", text=SOURCE))
+    result = _batch20(client).verify(_sentences(), Reference(id="r1", text=SOURCE))
     assert any("p9s9" in e for e in result.errors)
     assert all(j.label is Label.NOT_ENOUGH_INFO for j in result.judgements.values())
 
 
 def test_format_failure_is_recorded_and_does_not_crash():
     client = FakeClient(["garbage"] * 3)
-    result = LLMVerifier(client, retries=2).verify(_sentences(), Reference(id="r1", text=SOURCE))
+    result = _batch20(client, retries=2).verify(_sentences(), Reference(id="r1", text=SOURCE))
     assert len(result.errors) == 1
     assert all(j.label is Label.NOT_ENOUGH_INFO for j in result.judgements.values())
 
@@ -96,7 +103,7 @@ def test_batches_and_chunks_each_cost_one_call_and_any_chunk_supporting_wins():
     quote = "Merchants keep their own customers and brand"
 
     def respond(prompt: str) -> str:
-        if "STATEMENT (Chinese)" in prompt:
+        if "QUOTE (from the document" in prompt:
             return _confirm("full")
         if quote in prompt:
             return _reply({"id": "p1s1", "label": "supported", "quote": quote, "note": ""})
@@ -147,7 +154,7 @@ def _supported_reply() -> str:
 
 def test_confirm_full_keeps_supported_and_costs_one_extra_call():
     client = FakeClient([_supported_reply(), _confirm("full")])
-    result = LLMVerifier(client).verify(_sentences(), Reference(id="r1", text=SOURCE))
+    result = _batch20(client).verify(_sentences(), Reference(id="r1", text=SOURCE))
     assert result.judgements["p1s1"].label is Label.SUPPORTED
     assert result.judgements["p1s1"].quote is not None
     assert result.calls == 2
@@ -156,7 +163,7 @@ def test_confirm_full_keeps_supported_and_costs_one_extra_call():
 def test_confirm_partial_becomes_partially_supported_with_missing_note():
     client = FakeClient([_supported_reply(), _confirm("partial", "沒有提到品牌")])
     judgement = (
-        LLMVerifier(client).verify(_sentences(), Reference(id="r1", text=SOURCE)).judgements["p1s1"]
+        _batch20(client).verify(_sentences(), Reference(id="r1", text=SOURCE)).judgements["p1s1"]
     )
     assert judgement.label is Label.PARTIAL
     assert judgement.note == "Missing: 沒有提到品牌"
@@ -166,7 +173,7 @@ def test_confirm_partial_becomes_partially_supported_with_missing_note():
 def test_confirm_unrelated_drops_to_not_enough_info_and_clears_quote():
     client = FakeClient([_supported_reply(), _confirm("unrelated")])
     judgement = (
-        LLMVerifier(client).verify(_sentences(), Reference(id="r1", text=SOURCE)).judgements["p1s1"]
+        _batch20(client).verify(_sentences(), Reference(id="r1", text=SOURCE)).judgements["p1s1"]
     )
     assert judgement.label is Label.NOT_ENOUGH_INFO
     assert judgement.quote is None
@@ -175,14 +182,14 @@ def test_confirm_unrelated_drops_to_not_enough_info_and_clears_quote():
 
 def test_confirm_failure_is_recorded_and_treated_as_partial():
     client = FakeClient([_supported_reply(), "garbage", "garbage", "garbage"])
-    result = LLMVerifier(client, retries=2).verify(_sentences(), Reference(id="r1", text=SOURCE))
+    result = _batch20(client, retries=2).verify(_sentences(), Reference(id="r1", text=SOURCE))
     assert result.judgements["p1s1"].label is Label.PARTIAL
     assert any("recheck" in e for e in result.errors)
 
 
 def test_confirm_is_not_called_when_nothing_is_supported():
     client = FakeClient([_reply()])
-    result = LLMVerifier(client).verify(_sentences(), Reference(id="r1", text=SOURCE))
+    result = _batch20(client).verify(_sentences(), Reference(id="r1", text=SOURCE))
     assert result.calls == 1
     assert len(client.prompts) == 1
 
@@ -201,7 +208,7 @@ def test_sentence_id_with_brackets_from_model_is_accepted():
             _confirm("full"),
         ]
     )
-    result = LLMVerifier(client).verify(_sentences(), Reference(id="r1", text=SOURCE))
+    result = _batch20(client).verify(_sentences(), Reference(id="r1", text=SOURCE))
     assert result.errors == []
     assert result.judgements["p1s1"].label is Label.SUPPORTED
 
@@ -213,13 +220,13 @@ def test_later_chunk_with_full_support_wins_when_first_candidate_is_downgraded()
     source = f"{first} in some cases. " + "filler words " * 40 + f"{second}. " + "tail " * 40
 
     def respond(prompt: str) -> str:
-        if "STATEMENT (Chinese)" in prompt:
+        if "QUOTE (from the document" in prompt:
             return _confirm("full" if second in prompt else "partial", "細節")
         quote = second if second in prompt else first
         return _reply({"id": "p1s1", "quote": quote, "note": ""})
 
     client = FakeClient(respond)
-    verifier = LLMVerifier(client, max_chars=400, overlap=50)
+    verifier = LLMVerifier(client, max_chars=400, overlap=50, batch_size=20)
     judgement = verifier.verify(_sentences(), Reference(id="r1", text=source)).judgements["p1s1"]
     assert judgement.label is Label.SUPPORTED
     assert judgement.quote is not None
@@ -240,7 +247,7 @@ def test_one_malformed_item_does_not_discard_the_rest_of_the_batch():
             _confirm("full"),
         ]
     )
-    result = LLMVerifier(client).verify(_sentences(), Reference(id="r1", text=SOURCE))
+    result = _batch20(client).verify(_sentences(), Reference(id="r1", text=SOURCE))
     assert result.judgements["p1s1"].label is Label.SUPPORTED
     assert any("skipped malformed" in e for e in result.errors)
 
@@ -249,7 +256,7 @@ def test_overlong_quote_is_downgraded():
     long_source = "Merchants keep their own customers and brand. " + "x " * MAX_QUOTE_CHARS
     client = FakeClient([_reply({"id": "p1s1", "quote": long_source, "note": ""})])
     judgement = (
-        LLMVerifier(client, max_chars=10_000)
+        LLMVerifier(client, max_chars=10_000, batch_size=20)
         .verify(_sentences(), Reference(id="r1", text=long_source))
         .judgements["p1s1"]
     )
@@ -260,7 +267,7 @@ def test_overlong_quote_is_downgraded():
 def test_quote_appearing_twice_in_source_cannot_be_located():
     source = "Merchants keep their own customers. Other text. Merchants keep their own customers."
     client = FakeClient([_reply({"id": "p1s1", "quote": "Merchants keep their own customers"})])
-    result = LLMVerifier(client).verify(_sentences(), Reference(id="r1", text=source))
+    result = _batch20(client).verify(_sentences(), Reference(id="r1", text=source))
     judgement = result.judgements["p1s1"]
     assert judgement.label is Label.NOT_ENOUGH_INFO
     assert "multiple times" in judgement.note
@@ -273,7 +280,7 @@ def test_consecutive_transport_failures_abort_the_run():
         def __init__(self) -> None:
             self.calls = 0
 
-        def complete(self, prompt: str, system: str | None = None) -> str:
+        def complete(self, prompt: str, system: str | None = None, schema=None) -> str:
             self.calls += 1
             raise LLMTransportError("連不上")
 
@@ -296,3 +303,70 @@ def test_confirm_response_joins_a_list_of_missing_claims():
 
     result = ConfirmResponse.model_validate({"verdict": "partial", "missing": ["a", "b"]})
     assert result.missing == "a; b"
+
+
+def test_judge_prompt_puts_source_first_and_schema_limits_ids():
+    sentences = _sentences()
+    prompt = build_judge_prompt(sentences, "THE SOURCE TEXT")
+    # the source leads, so consecutive batches on one chunk share the longest possible prefix
+    assert prompt.startswith("<source>\nTHE SOURCE TEXT")
+    assert prompt.index("</source>") < prompt.index("<statements>")
+    item = judge_schema([s.id for s in sentences])["properties"]["results"]["items"]
+    assert item["properties"]["id"]["enum"] == [s.id for s in sentences]
+    assert set(item["required"]) == {"id", "quote"}  # no note: it only restated the quote
+
+
+def test_confirm_response_derives_missing_from_claims_without_evidence():
+    from factcheck.module.cite.verifier import ConfirmResponse
+
+    result = ConfirmResponse.model_validate(
+        {
+            "verdict": "full",
+            "claims": [
+                {"claim": "a", "evidence": "words"},
+                {"claim": "b", "evidence": "  "},
+            ],
+        }
+    )
+    assert result.missing == "b"
+    assert result.verdict == "partial"  # "full" with an unsupported claim is contradictory
+    ok = ConfirmResponse.model_validate(
+        {"verdict": "full", "claims": [{"claim": "a", "evidence": "words"}]}
+    )
+    assert ok.verdict == "full" and ok.missing == ""
+
+
+def test_confirm_verdict_follows_evidence_that_really_occurs_in_the_quote():
+    from factcheck.module.cite.verifier import ConfirmResponse
+
+    quote = "Once the cluster is delivered, contracted revenue ramps and becomes predictable."
+
+    def check(verdict, *evidence):
+        claims = [{"claim": f"c{i}", "evidence": e} for i, e in enumerate(evidence)]
+        return ConfirmResponse.model_validate({"verdict": verdict, "claims": claims}).verified(
+            quote
+        )
+
+    # model says partial, but every claim is evidenced by words that are in the quote
+    assert (
+        check("partial", "the cluster is delivered", "contracted revenue ramps").verdict == "full"
+    )
+    # model says full, but the evidence is invented
+    invented = check("full", "the cluster is delivered", "customers pay in advance")
+    assert invented.verdict == "partial" and invented.missing == "c1"
+    # no evidence at all and the model said unrelated
+    assert check("unrelated", "", "no such words here").verdict == "unrelated"
+    # evidence too short to prove anything does not count
+    assert check("full", "the").verdict == "partial"
+
+
+def test_default_asks_about_one_sentence_per_call():
+    seen: list[str] = []
+
+    def respond(prompt: str) -> str:
+        seen.append(prompt)
+        return json.dumps({"results": []})
+
+    LLMVerifier(FakeClient(respond)).verify(_sentences(), Reference(id="r1", text=SOURCE))
+    assert len(seen) == len(_sentences())
+    assert all(len(re.findall(r"^\[p\d+s\d+\]", p, re.M)) == 1 for p in seen)

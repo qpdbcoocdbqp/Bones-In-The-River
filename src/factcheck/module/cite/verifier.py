@@ -6,17 +6,30 @@ from dataclasses import dataclass, field
 from itertools import batched
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
-from factcheck.module.app.text import chunk_spans, locate_quote, means_nothing
+from factcheck.module.app.text import (
+    appears_in,
+    chunk_spans,
+    locate_quote,
+    locate_quote_fuzzy,
+    means_nothing,
+    missing_figures,
+)
 from factcheck.module.models import Judgement, Label, Reference, Sentence
 from factcheck.module.utils.llm import LLMClient, LLMFormatError, LLMTransportError, complete_json
 
-from .prompts import PROMPT_VERSION, SYSTEM, build_confirm_prompt, build_judge_prompt
+from .prompts import (
+    CONFIRM_SCHEMA,
+    CONFIRM_SYSTEM,
+    JUDGE_SYSTEM,
+    MAX_QUOTE_CHARS,
+    PROMPT_VERSION,
+    build_confirm_prompt,
+    build_judge_prompt,
+    judge_schema,
+)
 
-# the prompt asks for ~300 chars; over twice that is nearly a whole-passage paste, not evidence for
-# "that sentence"
-MAX_QUOTE_CHARS = 600
 MAX_TRANSPORT_FAILURES = (
     3  # abort after this many consecutive connection failures instead of timing out on every batch
 )
@@ -29,7 +42,7 @@ _RANK = {Label.SUPPORTED: 0, Label.PARTIAL: 1, Label.NOT_ENOUGH_INFO: 2}
 class JudgeItem(BaseModel):
     id: str
     quote: str
-    note: str = ""
+    note: str = ""  # judge-v7 no longer asks for it (it restated the quote); kept for old answers
 
     @field_validator("id", mode="before")
     @classmethod
@@ -44,9 +57,44 @@ class JudgeResponse(BaseModel):
     results: list[Any] = Field(default_factory=list)
 
 
+class ClaimEvidence(BaseModel):
+    claim: str
+    evidence: str = ""  # words of the quote that state the claim; empty = not stated
+
+
 class ConfirmResponse(BaseModel):
     verdict: Literal["full", "partial", "unrelated"]
     missing: str = ""  # details the quote does not state
+    claims: list[ClaimEvidence] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _missing_from_claims(self) -> ConfirmResponse:
+        """judge-v10 asks for claim + evidence pairs; what is missing is derived from them. A
+        verdict of "full" with a claim that has no evidence is contradictory, so it is not
+        trusted: the claim counts as missing and the verdict drops to partial."""
+        if self.claims:
+            absent = [c.claim for c in self.claims if not c.evidence.strip()]
+            self.missing = "; ".join(absent)
+            if absent and self.verdict == "full":
+                self.verdict = "partial"
+        return self
+
+    def verified(self, quote: str) -> ConfirmResponse:
+        """Trust only evidence that really occurs in the quote, and derive the verdict from it:
+        every claim evidenced = full; some = partial; none = unrelated if the model said so,
+        else partial. (The model's own verdict was seen to contradict its claim list both ways:
+        "partial" with every claim evidenced, "full" with a claim missing.)"""
+        if not self.claims:
+            return self
+        absent = [c.claim for c in self.claims if not appears_in(c.evidence, quote)]
+        verdict: Literal["full", "partial", "unrelated"]
+        if not absent:
+            verdict = "full"
+        elif len(absent) == len(self.claims) and self.verdict == "unrelated":
+            verdict = "unrelated"
+        else:
+            verdict = "partial"
+        return self.model_copy(update={"verdict": verdict, "missing": "; ".join(absent)})
 
     @field_validator("missing", mode="before")
     @classmethod
@@ -99,7 +147,7 @@ class LLMVerifier:
         *,
         max_chars: int = 30_000,
         overlap: int = 500,
-        batch_size: int = 20,
+        batch_size: int = 1,
         retries: int = 2,
     ) -> None:
         self.model = client.model
@@ -123,9 +171,7 @@ class LLMVerifier:
             for batch in batched(sentences, self._batch_size):
                 calls += 1
                 where = f"{reference.id}[{start}:{end}]"
-                response = self._call(
-                    build_judge_prompt(batch, chunk), JudgeResponse, where, errors
-                )
+                response = self.judge(batch, chunk, where, errors)
                 if response is None:
                     continue
                 batch_ids = {s.id for s in batch}
@@ -142,18 +188,17 @@ class LLMVerifier:
                         continue
                     candidates[item.id].append(self._check(item, reference.id, chunk, start))
 
-        claims = {s.id: s.claim for s in sentences}
+        by_id = {s.id: s for s in sentences}
         judgements: dict[str, Judgement] = {}
         for sid, found in candidates.items():
-            judgements[sid], extra = self._resolve(sid, claims[sid], reference.id, found, errors)
+            judgements[sid], extra = self._resolve(by_id[sid], reference, found, errors)
             calls += extra
         return VerifyResult(judgements=judgements, errors=errors, calls=calls)
 
     def _resolve(
         self,
-        sentence_id: str,
-        claim: str,
-        ref_id: str,
+        sentence: Sentence,
+        reference: Reference,
         found: Sequence[Judgement],
         errors: list[str],
     ) -> tuple[Judgement, int]:
@@ -164,14 +209,34 @@ class LLMVerifier:
         confirmed: list[Judgement] = []
         for judgement in (j for j in found if j.label is Label.SUPPORTED):
             calls += 1
-            confirmed.append(self._confirm(judgement, claim, errors))
+            confirmed.append(self._confirm(judgement, sentence, reference.name, errors))
             if confirmed[-1].label is Label.SUPPORTED:
                 break
         rest = [j for j in found if j.label is Label.NOT_ENOUGH_INFO]
-        return pick_best(sentence_id, ref_id, confirmed + rest), calls
+        return pick_best(sentence.id, reference.id, confirmed + rest), calls
+
+    def judge(
+        self, sentences: Sequence[Sentence], source: str, where: str, errors: list[str]
+    ) -> JudgeResponse | None:
+        """One judge call over `sentences` against `source`."""
+        return self._call(
+            build_judge_prompt(sentences, source),
+            JudgeResponse,
+            where,
+            errors,
+            system=JUDGE_SYSTEM,
+            json_schema=judge_schema([s.id for s in sentences]),
+        )
 
     def _call[T: BaseModel](
-        self, prompt: str, schema: type[T], where: str, errors: list[str]
+        self,
+        prompt: str,
+        schema: type[T],
+        where: str,
+        errors: list[str],
+        *,
+        system: str,
+        json_schema: dict[str, Any],
     ) -> T | None:
         """Call and validate; on failure record it and return None. Abort the whole run after
         repeated connection failures."""
@@ -179,7 +244,12 @@ class LLMVerifier:
             raise LLMTransportError("aborting: repeated connection failures")
         try:
             result = complete_json(
-                self._client, prompt, schema, system=SYSTEM, retries=self._retries
+                self._client,
+                prompt,
+                schema,
+                system=system,
+                retries=self._retries,
+                json_schema=json_schema,
             )
         except LLMTransportError as exc:
             with self._lock:
@@ -198,7 +268,9 @@ class LLMVerifier:
         self._transport_failures = 0
         return result
 
-    def _confirm(self, judgement: Judgement, claim: str, errors: list[str]) -> Judgement:
+    def _confirm(
+        self, judgement: Judgement, sentence: Sentence, doc: str, errors: list[str]
+    ) -> Judgement:
         """Strictly check whether the quote ALONE fully states the sentence.
 
         full is kept; partial is downgraded to partially related; unrelated is downgraded to
@@ -206,16 +278,29 @@ class LLMVerifier:
         """
         where = f"{judgement.ref_id}/{judgement.sentence_id} recheck"
         result = self._call(
-            build_confirm_prompt(claim, judgement.quote or "", judgement.ref_id),
+            build_confirm_prompt(sentence, judgement.quote or "", doc),
             ConfirmResponse,
             where,
             errors,
+            system=CONFIRM_SYSTEM,
+            json_schema=CONFIRM_SCHEMA,
         )
         if result is None:
             return judgement.model_copy(
                 update={
                     "label": Label.PARTIAL,
                     "note": "Recheck failed; full support not confirmed",
+                }
+            )
+        result = result.verified(judgement.quote or "")
+        if result.verdict == "full" and (
+            wrong := missing_figures(sentence.claim, judgement.quote or "")
+        ):
+            # the quote has to contain every figure of the statement, not just be on topic
+            return judgement.model_copy(
+                update={
+                    "label": Label.PARTIAL,
+                    "note": f"Missing: figure(s) {', '.join(wrong)} not in the quote",
                 }
             )
         if result.verdict == "full":
@@ -248,13 +333,15 @@ class LLMVerifier:
                 f"quote too long ({len(item.quote)} chars), "
                 "cannot serve as evidence for the sentence"
             )
-        span = locate_quote(item.quote, chunk)
+        span = locate_quote(item.quote, chunk) or locate_quote_fuzzy(item.quote, chunk)
         if span is None:
             return downgrade(
                 "quote check failed (not in source, too short, "
                 "or appears multiple times so cannot be located)"
             )
         start, end = span
+        if end - start > MAX_QUOTE_CHARS:
+            return downgrade(f"located quote too long ({end - start} chars)")
         return Judgement(
             sentence_id=item.id,
             ref_id=ref_id,

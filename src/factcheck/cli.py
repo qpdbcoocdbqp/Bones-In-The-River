@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import itertools
 import json
+import sqlite3
+from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated
 
@@ -9,7 +12,9 @@ import typer
 from .module.app.golden import golden_annotation
 from .module.app.render import to_markdown
 from .module.app.sheet import sample_meta, sheet_rows
+from .module.app.text import parse_body
 from .module.cite.annotate import annotate
+from .module.cite.citations import CATEGORIES, CitationReport, score_citations
 from .module.cite.evaluate import (
     ANY_RELEVANT,
     FULL,
@@ -22,6 +27,7 @@ from .module.cite.evaluate import (
     sentence_ids,
     weights_from_meta,
 )
+from .module.cite.probe import NoLLM, score_plan
 from .module.cite.retrieval import RetrievalVerifier
 from .module.cite.verifier import LLMVerifier, Verifier
 from .module.refer.fetch import BrowserFetcher, FetchError
@@ -31,14 +37,17 @@ from .module.refer.io import (
     load_body,
     load_references,
     read_gold,
+    read_golden,
     read_sample_meta,
     screen_references,
+    write_errors,
     write_label_sheet,
     write_manual_list,
     write_outputs,
     write_sample_meta,
 )
 from .module.refer.prep import prep
+from .module.utils.cache import DEFAULT_CACHE_DIR, DiskCache
 from .module.utils.embed import OpenAICompatEmbedder, make_reranker
 from .module.utils.llm import LLMError, OpenAICompatClient
 
@@ -89,7 +98,13 @@ def mark(
     max_chars: Annotated[
         int, typer.Option(help="Split a reference into chunks only above this length")
     ] = 30_000,
-    batch_size: Annotated[int, typer.Option(help="Sentences per call")] = 20,
+    batch_size: Annotated[
+        int,
+        typer.Option(
+            help="Sentences per call (1 asks about each sentence alone: best recall, needs a "
+            "server that caches the shared source prefix)"
+        ),
+    ] = 1,
     retries: Annotated[int, typer.Option(help="Retries on malformed responses")] = 2,
     min_ref_chars: Annotated[
         int, typer.Option(help="Skip references with less text than this (failed downloads)")
@@ -97,20 +112,33 @@ def mark(
     retrieve: Annotated[
         bool,
         typer.Option(
-            help="Embedding recall + rerank picks the passages the LLM reads (needs EMBED_MODEL; "
-            "uses RERANK_MODEL if set)"
+            help="Cosine recall over a saved vector index picks the passages (and so the "
+            "sources) the LLM reads for each sentence; needs EMBED_MODEL, uses RERANK_MODEL if "
+            "set. --no-retrieve reads every reference in full instead (slower)"
         ),
-    ] = False,
+    ] = True,
+    passage_chars: Annotated[
+        int, typer.Option(help="With --retrieve: size of an indexed passage in characters")
+    ] = 800,
+    passage_overlap: Annotated[
+        int, typer.Option(help="With --retrieve: overlap of neighbouring passages")
+    ] = 200,
+    pad: Annotated[
+        int, typer.Option(help="With --retrieve: context added around each recalled passage")
+    ] = 200,
     embed_model: Annotated[
         str | None, typer.Option(help="With --retrieve: overrides EMBED_MODEL")
     ] = None,
     rerank_model: Annotated[
         str | None, typer.Option(help="With --retrieve: overrides RERANK_MODEL")
     ] = None,
-    recall_k: Annotated[int, typer.Option(help="With --retrieve: passages kept by embedding")] = 20,
+    recall_k: Annotated[
+        int,
+        typer.Option(help="With --retrieve: passages recalled per sentence over ALL references"),
+    ] = 60,
     top_k: Annotated[
         int, typer.Option(help="With --retrieve: passages shown to the LLM after rerank")
-    ] = 3,
+    ] = 16,
     min_score: Annotated[
         float | None,
         typer.Option(
@@ -126,32 +154,78 @@ def mark(
         ),
     ] = None,
     workers: Annotated[int, typer.Option(help="With --retrieve: parallel sentences")] = 4,
+    cache: Annotated[
+        bool,
+        typer.Option(
+            help="Reuse LLM / embedding / rerank responses of earlier runs (--no-cache: always "
+            "ask the servers, e.g. to measure run-to-run variance)"
+        ),
+    ] = True,
+    cache_dir: Annotated[Path, typer.Option(help="Where the response caches live")] = (
+        DEFAULT_CACHE_DIR
+    ),
+    window: Annotated[
+        str | None,
+        typer.Option(
+            help="START:COUNT, e.g. 0:16: check only those sentences (numbered in body order); "
+            "for tuning in small steps, see dev/next_marker.md"
+        ),
+    ] = None,
+    thinking: Annotated[
+        bool,
+        typer.Option(
+            help="Let models with a reasoning mode think before answering (much slower; off "
+            "by default)"
+        ),
+    ] = False,
 ) -> None:
+    embedder: OpenAICompatEmbedder | None = None
+    reranker = None
     try:
-        client = OpenAICompatClient(model, env_file, base_url=base_url, api_key=api_key)
+        llm_cache = DiskCache(cache_dir / "llm.sqlite3") if cache else None
+        vector_cache = DiskCache(cache_dir / "embed.sqlite3") if cache else None
+        client = OpenAICompatClient(
+            model,
+            env_file,
+            base_url=base_url,
+            api_key=api_key,
+            cache=llm_cache,
+            thinking=thinking,
+        )
         verifier: Verifier
         if retrieve:
-            reranker = make_reranker(rerank_model, env_file, rerank_base_url, rerank_api_key)
+            reranker = make_reranker(
+                rerank_model, env_file, rerank_base_url, rerank_api_key, cache=vector_cache
+            )
             if reranker is None:
                 typer.echo("No RERANK_MODEL: ranking by embedding similarity only", err=True)
+            embedder = OpenAICompatEmbedder(
+                embed_model,
+                env_file,
+                base_url=embed_base_url,
+                api_key=embed_api_key,
+                cache=vector_cache,
+            )
             verifier = RetrievalVerifier(
                 client,
-                OpenAICompatEmbedder(
-                    embed_model, env_file, base_url=embed_base_url, api_key=embed_api_key
-                ),
+                embedder,
                 reranker,
+                passage_chars=passage_chars,
+                passage_overlap=passage_overlap,
                 recall_k=recall_k,
                 top_k=top_k,
+                pad=pad,
                 min_score=min_score,
                 top_refs=top_refs,
                 workers=workers,
                 retries=retries,
+                index_dir=cache_dir / "index" if cache else None,
             )
         else:
             verifier = LLMVerifier(
                 client, max_chars=max_chars, batch_size=batch_size, retries=retries
             )
-    except (LLMError, ImportError, ValueError) as exc:
+    except (LLMError, ImportError, ValueError, OSError, sqlite3.Error) as exc:
         typer.echo(f"Cannot create LLM backend: {exc}", err=True)
         raise typer.Exit(code=2) from exc
     try:
@@ -163,12 +237,36 @@ def mark(
             references,
             verifier,
             on_progress=lambda msg: typer.echo(msg, err=True),
+            window=_window(window),
         )
     except (LLMError, ValueError, OSError) as exc:
         typer.echo(f"Run failed, no output written: {exc}", err=True)
         raise typer.Exit(code=2) from exc
+    usage = client.usage
+    annotation.meta.usage = {
+        "llm_requests": usage.calls,
+        "llm_cache_hits": usage.cache_hits,
+        "prompt_tokens": usage.prompt_tokens,
+        "cached_prompt_tokens": usage.cached_prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "llm_seconds": round(usage.llm_seconds, 1),
+    }
+    if embedder is not None:
+        annotation.meta.usage |= {
+            "embed_requests": embedder.requests,
+            "embed_cache_hits": embedder.cache_hits,
+        }
+    if reranker is not None:
+        annotation.meta.usage |= {
+            "rerank_requests": reranker.requests,
+            "rerank_cache_hits": reranker.cache_hits,
+        }
     md_path, json_path = write_outputs(annotation, to_markdown(annotation), out)
     typer.echo(f"Wrote {md_path} and {json_path}")
+    typer.echo(
+        f"{annotation.meta.calls} verifier calls in {annotation.meta.elapsed_s}s; "
+        + ", ".join(f"{k}={v:g}" for k, v in annotation.meta.usage.items())
+    )
     manual_path = out / "manual_refs.md"
     write_manual_list(skipped, manual_path)
     for item in skipped:
@@ -305,10 +403,58 @@ def _fmt(score: Score) -> str:
     )
 
 
+def _pct(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.2f}"
+
+
+def _report_citations(report: CitationReport) -> None:
+    by_id, strict = report.by_id, report.strict
+    typer.echo(
+        f"Full (golden single passage), by source id: precision={_pct(by_id.precision)} "
+        f"recall={_pct(by_id.recall)} (TP={report.tp_id}, system={report.system_full}, "
+        f"gold={report.gold_full})"
+    )
+    typer.echo(
+        f"Full, strict (source and passage both right): precision={_pct(strict.precision)} "
+        f"recall={_pct(strict.recall)} (TP={report.tp_strict})"
+    )
+    typer.echo(
+        f"Citation hit rate: {_pct(report.hit_rate)}; quote chars precision="
+        f"{_pct(report.char_precision)} recall={_pct(report.char_recall)} "
+        f"F1={_pct(report.char_f1)}"
+    )
+    if report.retrieval_pairs:
+        typer.echo(
+            f"Retrieval: gold passages shown to the judge {report.retrieval_shown}/"
+            f"{report.retrieval_pairs} = {_pct(report.retrieval_recall)}"
+        )
+    typer.echo("Sentences by category: " + ", ".join(f"{c}={report.counts[c]}" for c in CATEGORIES))
+
+
 @app.command("eval")
 def evaluate_command(
     annotations: Annotated[Path, typer.Option(help="annotations.json produced by mark")],
-    gold: Annotated[Path, typer.Option(help="Filled-in label sheet CSV")],
+    gold: Annotated[
+        Path | None, typer.Option(help="Filled-in label sheet CSV (or use --golden)")
+    ] = None,
+    golden_json: Annotated[
+        Path | None,
+        typer.Option(
+            "--golden",
+            help="golden.json with verbatim quotes: adds citation-level metrics and errors.csv "
+            "(labels follow golden.single.csv)",
+        ),
+    ] = None,
+    refs: Annotated[
+        Path | None, typer.Option(help="With --golden: reference folder (default: next to it)")
+    ] = None,
+    errors_csv: Annotated[
+        Path | None,
+        typer.Option(
+            "--errors",
+            help="With --golden: where to write errors.csv (default: next to annotations.json)",
+        ),
+    ] = None,
     gold2: Annotated[Path | None, typer.Option(help="Second annotator CSV, for agreement")] = None,
     min_precision: Annotated[
         float | None, typer.Option(help="Threshold: sentence-level precision of full support")
@@ -329,7 +475,21 @@ def evaluate_command(
     With thresholds, pass/fail is decided (exit code 1 on failure).
     """
     annotation = load_annotation(annotations)
-    labels = read_gold(gold)
+    golden = None
+    if golden_json is not None:
+        try:
+            golden = read_golden(golden_json, refs or golden_json.parent / "refs")
+        except (OSError, ValueError, KeyError) as exc:
+            typer.echo(f"Cannot read golden: {exc!r}", err=True)
+            raise typer.Exit(code=2) from exc
+        shown = sentence_ids(annotation)  # a windowed run holds only some sentences
+        labels = {sid: g.row() for sid, g in golden.items() if sid in shown}
+        golden = {sid: g for sid, g in golden.items() if sid in shown}
+    elif gold is not None:
+        labels = read_gold(gold)
+    else:
+        typer.echo("Give --gold or --golden", err=True)
+        raise typer.Exit(code=2)
     unknown = {r for row in labels.values() for r in row.refs} - set(annotation.meta.ref_ids)
     if unknown:
         typer.echo(f"gold_refs contains unknown reference ids: {sorted(unknown)}", err=True)
@@ -343,7 +503,11 @@ def evaluate_command(
         )
         raise typer.Exit(code=2)
     weights = None
-    if strata is None:
+    if golden is not None:
+        if strata is not None:
+            typer.echo("--strata does not apply to --golden (every sentence is labeled)", err=True)
+            raise typer.Exit(code=2)
+    elif strata is None:
         typer.echo(
             "WARNING: --strata not given: the sheet is stratified, so the numbers below describe "
             "only the sampled sentences, not the whole article."
@@ -369,6 +533,17 @@ def evaluate_command(
     typer.echo(f"Any relevance, per sentence: {_fmt(any_sentence)}")
     any_paragraph = score_paragraphs(annotation, labels, ANY_RELEVANT, GOLD_ANY)
     typer.echo(f"Any relevance, per paragraph: {_fmt(any_paragraph)}")
+    if golden is not None:
+        report = score_citations(annotation, golden)
+        _report_citations(report)
+        path = errors_csv or annotations.parent / "errors.csv"
+        write_errors([asdict(e) for e in report.errors], path)
+        typer.echo(f"Wrote {len(report.errors)} misjudged sentences to {path}")
+    if meta.elapsed_s is not None or meta.usage:
+        typer.echo(
+            f"Cost: {meta.calls} verifier calls, {meta.elapsed_s}s; "
+            + ", ".join(f"{k}={v:g}" for k, v in meta.usage.items())
+        )
     if gold2 is not None:
         kappa = cohen_kappa(labels, read_gold(gold2))
         typer.echo("Annotator agreement kappa: " + ("n/a" if kappa is None else f"{kappa:.2f}"))
@@ -381,6 +556,118 @@ def evaluate_command(
     if failed:
         typer.echo(f"Below threshold: {', '.join(failed)}", err=True)
         raise typer.Exit(code=1)
+
+
+def _window(text: str | None) -> tuple[int, int] | None:
+    if text is None:
+        return None
+    try:
+        start, count = (int(v) for v in text.split(":"))
+    except ValueError as exc:
+        raise typer.BadParameter("expected START:COUNT, e.g. 0:16") from exc
+    if start < 0 or count < 1:
+        raise typer.BadParameter("START must be >= 0 and COUNT >= 1")
+    return start, count
+
+
+def _ints(text: str) -> list[int | None]:
+    """'1,2,all' -> [1, 2, None]."""
+    return [None if v.strip() in ("all", "none") else int(v) for v in text.split(",")]
+
+
+def _floats(text: str) -> list[float | None]:
+    return [None if v.strip() == "none" else float(v) for v in text.split(",")]
+
+
+@app.command()
+def probe(
+    body: Annotated[Path, typer.Option(help="Body file")],
+    refs: Annotated[Path, typer.Option(help="Reference folder")],
+    golden_json: Annotated[Path, typer.Option("--golden", help="golden.json of this article")],
+    env_file: Annotated[Path, typer.Option(help=".env with EMBED_* / RERANK_* settings")] = Path(
+        ".env"
+    ),
+    passage_chars: Annotated[str, typer.Option(help="Comma-separated values to try")] = "1000",
+    top_refs: Annotated[str, typer.Option(help="Comma-separated; 'all' = no pruning")] = "all",
+    recall_k: Annotated[str, typer.Option(help="Comma-separated")] = "20",
+    top_k: Annotated[str, typer.Option(help="Comma-separated")] = "3",
+    pad: Annotated[str, typer.Option(help="Comma-separated")] = "100",
+    min_score: Annotated[str, typer.Option(help="Comma-separated; 'none' = never skip")] = "none",
+    rerank: Annotated[bool, typer.Option(help="Use RERANK_MODEL if set")] = True,
+    cache_dir: Annotated[Path, typer.Option(help="Embedding / rerank cache")] = DEFAULT_CACHE_DIR,
+) -> None:
+    """Stages A-C without the LLM: for each retrieval setting, the share of golden single-passage
+    quotes the judge would see, and how many pairs and characters it would read."""
+    try:
+        vector_cache = DiskCache(cache_dir / "embed.sqlite3")
+        embedder = OpenAICompatEmbedder(env_file=env_file, cache=vector_cache)
+        reranker = make_reranker(env_file=env_file, cache=vector_cache) if rerank else None
+        references, _ = screen_references(load_references(refs), refs, MIN_REF_CHARS)
+        golden = read_golden(golden_json, refs)
+    except (LLMError, OSError, ValueError, KeyError, sqlite3.Error) as exc:
+        typer.echo(f"Cannot set up the probe: {exc!r}", err=True)
+        raise typer.Exit(code=2) from exc
+    sentences = [s for b in parse_body(load_body(body)) for s in b.sentences]
+    typer.echo(
+        f"{len(sentences)} sentences x {len(references)} references; embed {embedder.model}, "
+        f"rerank {reranker.model if reranker else 'none'}"
+    )
+    typer.echo(
+        "passage_chars top_refs recall_k top_k pad min_score | kept shown/gold pairs chars skipped"
+    )
+    grid = itertools.product(
+        _ints(passage_chars),
+        _ints(top_refs),
+        _ints(recall_k),
+        _ints(top_k),
+        _ints(pad),
+        _floats(min_score),
+    )
+    scored = None
+    for chars, n_refs, k_recall, k_top, padding, threshold in grid:
+        if chars is None or k_recall is None or k_top is None or padding is None:
+            raise typer.BadParameter("only top_refs and min_score accept all / none")
+        try:
+            verifier = RetrievalVerifier(
+                NoLLM(),
+                embedder,
+                reranker,
+                passage_chars=chars,
+                passage_overlap=min(250, chars // 4),
+                recall_k=k_recall,
+                top_k=min(k_top, k_recall),
+                pad=padding,
+                min_score=threshold,
+                top_refs=n_refs,
+                index_dir=cache_dir / "index",
+            )
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        try:
+            plans, errors = verifier.plan(sentences, references)
+        except LLMError as exc:
+            typer.echo(f"Embedding failed: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+        result = score_plan(plans, sentences, references, golden)
+        typer.echo(
+            f"{chars:>13} {n_refs or 'all':>8} {k_recall:>8} {k_top:>5} {padding:>3} "
+            f"{'none' if threshold is None else threshold:>9} | {_pct(result.kept_rate):>4} "
+            f"{result.shown:>3}/{result.gold_passages:<3} ({_pct(result.recall)}) "
+            f"{result.pairs:>5} {result.chars:>8} {result.skipped:>7}"
+            + (f"  [{len(errors)} errors]" if errors else "")
+        )
+        if threshold is None and result.positive_scores:
+            scored = result
+    if scored is not None:
+        pos, neg = sorted(scored.positive_scores), sorted(scored.negative_scores)
+        floor = pos[0]
+        typer.echo(
+            f"Stage C (rerank, last setting without min_score): cited pairs {len(pos)}, "
+            f"min={pos[0]:.3f} p10={pos[len(pos) // 10]:.3f}; uncited pairs {len(neg)}, "
+            f"below the cited minimum: {sum(x < floor for x in neg)} "
+            f"(= pairs min_score={floor:.3f} would skip without losing a cited one)"
+        )
+    typer.echo(f"Cache: embed requests={embedder.requests} hits={embedder.cache_hits}")
 
 
 if __name__ == "__main__":

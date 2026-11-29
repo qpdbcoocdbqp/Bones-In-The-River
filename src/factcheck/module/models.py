@@ -17,12 +17,19 @@ class Label(StrEnum):
 class Reference(BaseModel):
     id: str
     text: str
+    title: str = ""  # from sources.json; tells the recheck who speaks and what the document covers
+
+    @property
+    def name(self) -> str:
+        """How prompts refer to the document: the id alone says nothing (e.g. "R1")."""
+        return f"{self.id}: {self.title}" if self.title else self.id
 
 
 class Sentence(BaseModel):
     id: str  # e.g. "p3s2": sentence 2 of paragraph 3
     text: str  # original text (Markdown kept)
     claim: str  # plain text sent to the judge (link syntax removed)
+    context: str = ""  # the previous sentence of the paragraph, to resolve words like 這／此
 
 
 class Block(BaseModel):
@@ -41,6 +48,9 @@ class Judgement(BaseModel):
     quote: str | None = None
     span: tuple[int, int] | None = None  # character range of the quote in the full reference text
     note: str = ""
+    # ranges of the reference text the judge was shown (retrieval mode); [] = the pair was skipped
+    # before any LLM call; None = the whole reference was shown
+    shown: list[tuple[int, int]] | None = None
 
 
 class SentenceResult(BaseModel):
@@ -70,8 +80,12 @@ class RunMeta(BaseModel):
     prompt_version: str
     calibrated: bool = False
     ref_ids: list[str]
-    calls: int = 0
+    calls: int = 0  # judge + recheck calls the verifier made (format retries not counted)
     errors: list[str] = Field(default_factory=list)
+    elapsed_s: float | None = None  # wall time of annotate
+    usage: dict[str, float] = Field(
+        default_factory=dict
+    )  # client / embedder cost counters (requests, cache hits, tokens); see cli.mark
 
 
 class Annotation(BaseModel):
@@ -97,6 +111,38 @@ class GoldRow(BaseModel):
     sentence_id: str
     level: GoldLevel
     refs: frozenset[str] = frozenset()
+
+
+class GoldCitation(BaseModel):
+    """One quote of golden.json, located in the reference text."""
+
+    ref: str
+    quote: str
+    span: tuple[int, int] | None  # None: the quote cannot be located uniquely in the raw text
+    alone: bool = False  # this passage alone fully supports the sentence
+
+
+class GoldSentence(BaseModel):
+    """One sentence of golden.json (examples/<name>/golden.json)."""
+
+    id: str
+    label: GoldLevel  # full = the citations together fully support the sentence
+    single_passage_full: bool = False  # one passage alone does (the only kind `mark` outputs)
+    citations: list[GoldCitation] = Field(default_factory=list)
+    note: str = ""
+
+    def row(self) -> GoldRow:
+        """As a golden.single.csv row: full only if one passage alone supports the sentence."""
+        if self.single_passage_full:
+            return GoldRow(
+                sentence_id=self.id,
+                level="full",
+                refs=frozenset(c.ref for c in self.citations if c.alone),
+            )
+        level: GoldLevel = "partial" if self.label == "full" else self.label
+        return GoldRow(
+            sentence_id=self.id, level=level, refs=frozenset(c.ref for c in self.citations)
+        )
 
 
 class RefResult(BaseModel):

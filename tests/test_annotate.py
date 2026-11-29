@@ -18,7 +18,7 @@ REFS = [
 
 
 def _respond(prompt: str) -> str:
-    if "STATEMENT (Chinese)" in prompt:  # 第二階段：r1 完整支持，r2 只有部分
+    if "QUOTE (from the document" in prompt:  # 第二階段：r1 完整支持，r2 只有部分
         if "Merchants keep their own customers" in prompt:
             return json.dumps({"verdict": "full", "missing": "無"})
         return json.dumps({"verdict": "partial", "missing": "沒有說明由誰控制"})
@@ -43,7 +43,7 @@ def _respond(prompt: str) -> str:
 
 @pytest.fixture
 def annotation():
-    return annotate(BODY, REFS, LLMVerifier(FakeClient(_respond)))
+    return annotate(BODY, REFS, LLMVerifier(FakeClient(_respond), batch_size=20))
 
 
 def test_sources_are_attached_per_paragraph(annotation):
@@ -93,15 +93,15 @@ def test_duplicate_reference_ids_are_rejected():
     """審查發現：earnings.txt 與 earnings.md 的 id 相同，結果會互相覆蓋。"""
     refs = [Reference(id="earnings", text="a"), Reference(id="earnings", text="b")]
     with pytest.raises(ValueError, match="Duplicate reference id"):
-        annotate(BODY, refs, LLMVerifier(FakeClient(_respond)))
+        annotate(BODY, refs, LLMVerifier(FakeClient(_respond), batch_size=20))
 
 
 def test_markdown_header_warns_when_some_calls_failed():
-    bad = annotate(BODY, REFS, LLMVerifier(FakeClient(["garbage"] * 20), retries=0))
+    bad = annotate(BODY, REFS, LLMVerifier(FakeClient(["garbage"] * 20), retries=0, batch_size=20))
     assert bad.meta.errors
     assert "result is incomplete" in to_markdown(bad)
     assert "result is incomplete" not in to_markdown(
-        annotate(BODY, REFS, LLMVerifier(FakeClient(_respond)))
+        annotate(BODY, REFS, LLMVerifier(FakeClient(_respond), batch_size=20))
     )
 
 

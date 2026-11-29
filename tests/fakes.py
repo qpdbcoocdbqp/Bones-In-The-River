@@ -12,7 +12,7 @@ class FakeClient:
         self._responses = responses
         self.prompts: list[str] = []
 
-    def complete(self, prompt: str, system: str | None = None) -> str:
+    def complete(self, prompt: str, system: str | None = None, schema=None) -> str:
         self.prompts.append(prompt)
         if callable(self._responses):
             return self._responses(prompt)
