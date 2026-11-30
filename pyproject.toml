@@ -43,6 +43,10 @@ strict = true
 files = ["src"]
 mypy_path = "src"
 
+[[tool.mypy.overrides]]
+module = ["fitz"]  # PyMuPDF ships no type stubs or py.typed
+ignore_missing_imports = true
+
 [tool.importlinter]
 root_package = "factcheck"
 

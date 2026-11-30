@@ -298,20 +298,20 @@ def transcript_to_markdown(pdf_path: str | Path) -> str:
         out.append(" · ".join(ln.text.strip() for ln in cover if ln is not biggest))
 
     for block in blocks:
-        lines = _strip_blank(block)
-        head = lines[0].strip()
+        block_lines = _strip_blank(block)
+        head = block_lines[0].strip()
         if head in _PARTICIPANT_SECTIONS:
             out.append(f"## {head.title()}")
-            out.append("\n".join(f"- {n} — {t}" for n, t in _participants(lines[1:])))
+            out.append("\n".join(f"- {n} — {t}" for n, t in _participants(block_lines[1:])))
             continue
         if _SECTION.match(head):
             out.append(f"## {head.title()}")
-            lines = _strip_blank(lines[1:])
-            if not lines:
+            block_lines = _strip_blank(block_lines[1:])
+            if not block_lines:
                 continue
-        parsed = _speaker(lines, known)
+        parsed = _speaker(block_lines, known)
         if parsed is None:
-            out.extend(_paragraphs(lines))  # e.g. "Operator: ..." lines
+            out.extend(_paragraphs(block_lines))  # e.g. "Operator: ..." lines
             continue
         name, title, qa, text = parsed
         label = " · ".join(x for x in (f"**{name}**", title, qa) if x)

@@ -196,10 +196,9 @@ class RetrievalVerifier(LLMVerifier):
     def _verify_sentence(
         self, sentence: Sentence, passages: Sequence[Span], reference: Reference
     ) -> tuple[Judgement, int, list[str]]:
-        text = reference.text
         where = f"{reference.id}/{sentence.id}"
         errors: list[str] = []
-        selection = self.select(sentence.claim, passages, text, where, errors)
+        selection = self.select(sentence.claim, passages, reference.text, where, errors)
         if selection.ranges is None:
             skipped = Judgement(
                 sentence_id=sentence.id,
@@ -209,7 +208,20 @@ class RetrievalVerifier(LLMVerifier):
                 shown=[],
             )
             return skipped, 0, errors
-        ranges = selection.ranges
+        judgement, calls = self._judge_ranges(sentence, reference, selection.ranges, where, errors)
+        return judgement.model_copy(update={"shown": selection.ranges}), calls, errors
+
+    def _judge_ranges(
+        self,
+        sentence: Sentence,
+        reference: Reference,
+        ranges: Sequence[Span],
+        where: str,
+        errors: list[str],
+    ) -> tuple[Judgement, int]:
+        """Judge one sentence against the selected excerpts of one reference: (judgement, LLM
+        calls). The hook subclasses replace (StagedVerifier); selection and `shown` stay here."""
+        text = reference.text
         source = _GAP.join(text[a:b] for a, b in ranges)
         response = self.judge([sentence], source, where, errors)
 
@@ -225,7 +237,7 @@ class RetrievalVerifier(LLMVerifier):
                 continue
             found.append(self._locate(item, reference.id, text, ranges))
         judgement, confirm_calls = self._resolve(sentence, reference, found, errors)
-        return judgement.model_copy(update={"shown": ranges}), 1 + confirm_calls, errors
+        return judgement, 1 + confirm_calls
 
     def select(
         self,

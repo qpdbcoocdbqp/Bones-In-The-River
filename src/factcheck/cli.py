@@ -5,7 +5,7 @@ import json
 import sqlite3
 from dataclasses import asdict
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -29,6 +29,7 @@ from .module.cite.evaluate import (
 )
 from .module.cite.probe import NoLLM, score_plan
 from .module.cite.retrieval import RetrievalVerifier
+from .module.cite.staged import StagedVerifier
 from .module.cite.verifier import LLMVerifier, Verifier
 from .module.refer.fetch import BrowserFetcher, FetchError
 from .module.refer.io import (
@@ -117,6 +118,21 @@ def mark(
             "set. --no-retrieve reads every reference in full instead (slower)"
         ),
     ] = True,
+    staged: Annotated[
+        bool,
+        typer.Option(
+            help="With --retrieve: one task per LLM call (locate unit numbers, split the "
+            "sentence into claims, find evidence per claim) with checks in code in between, "
+            "instead of one judge prompt"
+        ),
+    ] = False,
+    staged_recheck: Annotated[
+        bool,
+        typer.Option(
+            help="With --staged: split the sentence into claims and find evidence per claim; "
+            "--no-staged-recheck keeps the single-prompt recheck"
+        ),
+    ] = True,
     passage_chars: Annotated[
         int, typer.Option(help="With --retrieve: size of an indexed passage in characters")
     ] = 800,
@@ -179,6 +195,10 @@ def mark(
         ),
     ] = False,
 ) -> None:
+    if staged and not retrieve:
+        raise typer.BadParameter("--staged needs --retrieve (the default)")
+    if not staged_recheck and not staged:
+        raise typer.BadParameter("--no-staged-recheck only applies with --staged")
     embedder: OpenAICompatEmbedder | None = None
     reranker = None
     try:
@@ -206,21 +226,24 @@ def mark(
                 api_key=embed_api_key,
                 cache=vector_cache,
             )
-            verifier = RetrievalVerifier(
-                client,
-                embedder,
-                reranker,
-                passage_chars=passage_chars,
-                passage_overlap=passage_overlap,
-                recall_k=recall_k,
-                top_k=top_k,
-                pad=pad,
-                min_score=min_score,
-                top_refs=top_refs,
-                workers=workers,
-                retries=retries,
-                index_dir=cache_dir / "index" if cache else None,
-            )
+            settings: dict[str, Any] = {
+                "passage_chars": passage_chars,
+                "passage_overlap": passage_overlap,
+                "recall_k": recall_k,
+                "top_k": top_k,
+                "pad": pad,
+                "min_score": min_score,
+                "top_refs": top_refs,
+                "workers": workers,
+                "retries": retries,
+                "index_dir": cache_dir / "index" if cache else None,
+            }
+            if staged:
+                verifier = StagedVerifier(
+                    client, embedder, reranker, split_recheck=staged_recheck, **settings
+                )
+            else:
+                verifier = RetrievalVerifier(client, embedder, reranker, **settings)
         else:
             verifier = LLMVerifier(
                 client, max_chars=max_chars, batch_size=batch_size, retries=retries

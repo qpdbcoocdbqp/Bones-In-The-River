@@ -280,3 +280,44 @@ def missing_figures(statement: str, quote: str) -> list[str]:
             shown = f"{value:,.0f}" if value >= 1000 else f"{value:g}"
             missing.append(f"{shown}{'%' if is_percent else ''}")
     return missing
+
+
+_CLOSERS = "\"'”’)\\]」』）】"
+# A unit ends after a sentence end plus its closing quotes/brackets (kept in the unit): a Latin end
+# only before whitespace (not "3.5" or "e.g.x"), a CJK end anywhere (CJK text has no spaces).
+# A line break also ends a unit.
+_UNIT_END = re.compile(rf"[.!?][{_CLOSERS}]*(?=\s)|[。！？][{_CLOSERS}]*|\n")
+# where an over-long unit is cut: after a space or CJK clause punctuation
+_SOFT_BREAK = re.compile(r"[ \t，、；：,;:]")
+
+
+def unit_spans(text: str, max_chars: int = 300) -> list[tuple[int, int]]:
+    """Cut `text` into sentence-sized units: (start, end) offsets, in order, that never overlap,
+    never start or end with whitespace, and are verbatim slices of `text`. Auto-generated captions
+    have no punctuation, so a unit longer than `max_chars` is cut at the last space or CJK comma
+    in its second half (hard cut at `max_chars` if there is none)."""
+    spans: list[tuple[int, int]] = []
+
+    def keep(start: int, end: int) -> None:
+        piece = text[start:end]
+        if piece.strip():  # trimmed, so never empty or inverted
+            spans.append(
+                (start + len(piece) - len(piece.lstrip()), end - len(piece) + len(piece.rstrip()))
+            )
+
+    def add(start: int, end: int) -> None:
+        while end - start > max_chars:
+            window = text[start + max_chars // 2 : start + max_chars]
+            breaks = list(_SOFT_BREAK.finditer(window))
+            cut = start + max_chars // 2 + breaks[-1].end() if breaks else start + max_chars
+            keep(start, cut)
+            start = cut
+        keep(start, end)
+
+    start = 0
+    for match in _UNIT_END.finditer(text):
+        end = match.start() if match.group() == "\n" else match.end()
+        add(start, end)
+        start = match.end()
+    add(start, len(text))
+    return spans

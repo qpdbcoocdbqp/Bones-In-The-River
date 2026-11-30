@@ -292,7 +292,13 @@ class LLMVerifier:
                     "note": "Recheck failed; full support not confirmed",
                 }
             )
-        result = result.verified(judgement.quote or "")
+        return self._apply_verdict(result.verified(judgement.quote or ""), judgement, sentence)
+
+    @staticmethod
+    def _apply_verdict(
+        result: ConfirmResponse, judgement: Judgement, sentence: Sentence
+    ) -> Judgement:
+        """Turn a verified recheck into the judgement's final label (the hooks in code)."""
         if result.verdict == "full" and (
             wrong := missing_figures(sentence.claim, judgement.quote or "")
         ):
