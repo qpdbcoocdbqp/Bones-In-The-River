@@ -99,6 +99,20 @@ def test_quote_outside_shown_excerpts_is_downgraded():
     assert result.judgements["p1s1"].label is Label.NOT_ENOUGH_INFO
 
 
+@pytest.mark.parametrize(
+    ("reranker", "given", "expected"),
+    [
+        (None, {}, (60, 16)),
+        (FakeReranker(), {}, (120, 5)),
+        (FakeReranker(), {"recall_k": 3}, (3, 3)),
+        (None, {"top_k": 80}, (80, 80)),
+    ],
+)
+def test_default_depth_depends_on_the_reranker(reranker, given, expected):
+    verifier = RetrievalVerifier(NoLLM(), FakeEmbedder(), reranker, **given)
+    assert (verifier._recall_k, verifier._top_k) == expected
+
+
 def test_min_score_skips_the_llm():
     prompts: list[str] = []
     verifier = RetrievalVerifier(
@@ -118,6 +132,30 @@ def test_rerank_failure_falls_back_to_embedding_order_and_is_reported():
     result = verifier.verify(_sentences(), Reference(id="r1", text=SOURCE))
     assert result.judgements["p1s1"].label is Label.SUPPORTED
     assert any("rerank failed" in e for e in result.errors)
+
+
+def test_every_rerank_happens_before_the_first_llm_call():
+    events: list[str] = []
+
+    class Reranker(FakeReranker):
+        def rerank(self, query: str, documents: Sequence[str]) -> list[float]:
+            events.append("rerank")
+            return super().rerank(query, documents)
+
+    reply = _llm([])
+
+    def llm(prompt: str) -> str:
+        events.append("llm")
+        return reply(prompt)
+
+    refs = [Reference(id="weather", text=FILLER), Reference(id="merchants", text=SOURCE)]
+    annotate(
+        "merchants customers brand。weather harbour。",
+        refs,
+        RetrievalVerifier(FakeClient(llm), FakeEmbedder(), Reranker()),
+    )
+    assert events.count("rerank") == 4  # two sentences x two references
+    assert "llm" in events and "rerank" not in events[events.index("llm") :]
 
 
 def test_claim_embeddings_are_reused_across_references():

@@ -2,10 +2,11 @@
 
 Once per run: the passages of ALL references go into one vector index (saved on disk, so it is not
 rebuilt next time) and each sentence is searched against it by cosine similarity. The sources a
-sentence is judged against are the ones that own its best `recall_k` passages. Then per
-(sentence, reference): optional rerank -> merge the best few passages (plus some context) -> ONE
-small judge call -> the same quote check and strict recheck as LLMVerifier. Sentences run on a
-thread pool.
+sentence is judged against are the ones that own its best `recall_k` passages. The optional rerank
+of every (sentence, reference) also happens here, before the first LLM call, so a server that holds
+one model at a time is not made to swap between the two. Then per (sentence, reference): the best
+few passages (plus some context) -> ONE small judge call -> the same quote check and strict recheck
+as LLMVerifier. Sentences run on a thread pool.
 """
 
 from __future__ import annotations
@@ -39,6 +40,11 @@ _GAP = "\n\n[...]\n\n"  # between non-adjacent excerpts; `[...]` is ignored by t
 
 Span = tuple[int, int]
 
+# (recall_k, top_k) when not given. A reranker orders well enough that 5 passages per reference show
+# as many golden quotes as cosine's 16 with half the text, if it may look deeper (docs/rerank.md).
+_COSINE_DEPTH = (60, 16)
+_RERANK_DEPTH = (120, 5)
+
 
 @dataclass(frozen=True)
 class Selection:
@@ -66,8 +72,8 @@ class RetrievalVerifier(LLMVerifier):
         *,
         passage_chars: int = 800,
         passage_overlap: int = 200,
-        recall_k: int = 60,
-        top_k: int = 16,
+        recall_k: int | None = None,
+        top_k: int | None = None,
         pad: int = 200,
         min_score: float | None = None,
         top_refs: int | None = None,
@@ -75,6 +81,12 @@ class RetrievalVerifier(LLMVerifier):
         retries: int = 2,
         index_dir: Path | None = None,
     ) -> None:
+        default_recall, default_top = _COSINE_DEPTH if reranker is None else _RERANK_DEPTH
+        # a default never contradicts the other, explicit value
+        if recall_k is None:
+            recall_k = max(default_recall, top_k or 0)
+        if top_k is None:
+            top_k = min(default_top, recall_k)
         if not 1 <= top_k <= recall_k:
             raise ValueError("need 1 <= top_k <= recall_k")
         if workers < 1:
@@ -103,14 +115,34 @@ class RetrievalVerifier(LLMVerifier):
         self.index_size = 0
         # (sentence id, ref id) -> that reference's recalled passages, best first
         self._recalled: dict[tuple[str, str], list[Span]] | None = None
+        # same keys -> what the judge will read, and the rerank errors met on the way
+        self._selected: dict[tuple[str, str], tuple[Selection, list[str]]] = {}
 
     def prepare(self, sentences: Sequence[Sentence], references: Sequence[Reference]) -> None:
-        """Index the references (or load the saved index) and recall passages for every sentence."""
+        """Index the references (or load the saved index), then recall and rerank the passages of
+        every sentence."""
         index, self.index_loaded = load_or_build(
             references, self._embedder, self._passage_chars, self._passage_overlap, self._index_dir
         )
         self.index_size = len(index)
         self._recalled = self._recall(sentences, index)
+        self._selected = self._select_all(sentences, references)
+
+    def _select_all(
+        self, sentences: Sequence[Sentence], references: Sequence[Reference]
+    ) -> dict[tuple[str, str], tuple[Selection, list[str]]]:
+        claims = {s.id: s.claim for s in sentences}
+        texts = {r.id: r.text for r in references}
+
+        def run(item: tuple[tuple[str, str], list[Span]]) -> tuple[Selection, list[str]]:
+            (sid, ref_id), passages = item
+            errors: list[str] = []
+            where = f"{ref_id}/{sid}"
+            return self.select(claims[sid], passages, texts[ref_id], where, errors), errors
+
+        recalled = self._recalled or {}
+        with ThreadPoolExecutor(max_workers=self._workers) as pool:
+            return dict(zip(recalled, pool.map(run, recalled.items()), strict=True))
 
     def _recall(
         self, sentences: Sequence[Sentence], index: PassageIndex
@@ -163,7 +195,9 @@ class RetrievalVerifier(LLMVerifier):
         calls = 0
         with ThreadPoolExecutor(max_workers=self._workers) as pool:
             futures = [
-                pool.submit(self._verify_sentence, s, recalled[s.id, reference.id], reference)
+                pool.submit(
+                    self._verify_sentence, s, reference, *self._selected[s.id, reference.id]
+                )
                 for s in todo
             ]
             for sentence, future in zip(todo, futures, strict=True):
@@ -180,25 +214,19 @@ class RetrievalVerifier(LLMVerifier):
         Selection for every pair that has a recalled passage. For tuning the retrieval against
         golden quotes in seconds (`factcheck probe`)."""
         self.prepare(sentences, references)
-        by_id = {r.id: r for r in references}
-        plans: dict[tuple[str, str], Selection] = {}
-        errors: list[str] = []
-        for sentence in sentences:
-            for (sid, ref_id), passages in (self._recalled or {}).items():
-                if sid != sentence.id:
-                    continue
-                where = f"{ref_id}/{sid}"
-                plans[sid, ref_id] = self.select(
-                    sentence.claim, passages, by_id[ref_id].text, where, errors
-                )
+        plans = {key: selection for key, (selection, _) in self._selected.items()}
+        errors = [e for _, found in self._selected.values() for e in found]
         return plans, errors
 
     def _verify_sentence(
-        self, sentence: Sentence, passages: Sequence[Span], reference: Reference
+        self,
+        sentence: Sentence,
+        reference: Reference,
+        selection: Selection,
+        rerank_errors: Sequence[str],
     ) -> tuple[Judgement, int, list[str]]:
         where = f"{reference.id}/{sentence.id}"
-        errors: list[str] = []
-        selection = self.select(sentence.claim, passages, reference.text, where, errors)
+        errors = list(rerank_errors)
         if selection.ranges is None:
             skipped = Judgement(
                 sentence_id=sentence.id,

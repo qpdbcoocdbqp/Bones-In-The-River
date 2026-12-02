@@ -149,12 +149,19 @@ def mark(
         str | None, typer.Option(help="With --retrieve: overrides RERANK_MODEL")
     ] = None,
     recall_k: Annotated[
-        int,
-        typer.Option(help="With --retrieve: passages recalled per sentence over ALL references"),
-    ] = 60,
+        int | None,
+        typer.Option(
+            help="With --retrieve: passages recalled per sentence over ALL references "
+            "(default: 120 with a rerank model, else 60)"
+        ),
+    ] = None,
     top_k: Annotated[
-        int, typer.Option(help="With --retrieve: passages shown to the LLM after rerank")
-    ] = 16,
+        int | None,
+        typer.Option(
+            help="With --retrieve: passages shown to the LLM per sentence and reference "
+            "(default: 5 with a rerank model, else 16)"
+        ),
+    ] = None,
     min_score: Annotated[
         float | None,
         typer.Option(
