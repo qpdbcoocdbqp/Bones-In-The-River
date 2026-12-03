@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from factcheck.module.models import GoldSentence, Reference, Sentence
+from factcheck.module.models import GoldSentence, Sentence
 
 from .retrieval import Selection
 
@@ -16,7 +16,7 @@ Span = tuple[int, int]
 
 @dataclass
 class ProbeResult:
-    gold_passages: int = 0  # gold `alone` passages of single-passage-full sentences
+    gold_passages: int = 0  # every golden citation (an unlocatable one is never shown)
     kept: int = 0  # stage A: their (sentence, ref) pair survived top_refs
     shown: int = 0  # stage B: the passage lies entirely inside what the judge would read
     pairs: int = 0  # (sentence, ref) pairs that would get a judge call
@@ -39,7 +39,6 @@ class ProbeResult:
 def score_plan(
     plans: Mapping[tuple[str, str], Selection],
     sentences: Sequence[Sentence],
-    references: Sequence[Reference],
     golden: Mapping[str, GoldSentence],
 ) -> ProbeResult:
     result = ProbeResult()
@@ -55,17 +54,12 @@ def score_plan(
             (result.positive_scores if cited else result.negative_scores).append(
                 selection.best_score
             )
-    known = {r.id for r in references}
     for s in sentences:
         gold = golden.get(s.id)
-        if gold is None or not gold.single_passage_full:
-            continue
-        for c in gold.citations:
-            if not c.alone or c.span is None or c.ref not in known:
-                continue
+        for c in gold.citations if gold is not None else []:
             result.gold_passages += 1
             planned = plans.get((s.id, c.ref))
-            if planned is None:
+            if planned is None or c.span is None:
                 continue
             result.kept += 1
             if planned.ranges is not None and any(

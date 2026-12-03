@@ -1,32 +1,19 @@
 import csv
+import json
 from pathlib import Path
 
-import pytest
-
 from factcheck.module.app.sheet import sample_sentences, sheet_rows
-from factcheck.module.cite.evaluate import (
-    ANY_RELEVANT,
-    FULL,
-    GOLD_ANY,
-    GOLD_FULL,
-    cohen_kappa,
-    score_paragraphs,
-    score_sentences,
-    weights_from_meta,
-)
 from factcheck.module.models import (
     Annotation,
     Block,
     BlockResult,
-    GoldRow,
     Judgement,
     Label,
     RunMeta,
-    SampleMeta,
     Sentence,
     SentenceResult,
 )
-from factcheck.module.refer.io import read_gold, write_label_sheet
+from factcheck.module.refer.io import write_label_sheet
 
 
 def _result(sid: str, *judgements: tuple[str, Label]) -> SentenceResult:
@@ -51,13 +38,6 @@ def _annotation(blocks: list[list[SentenceResult]]) -> Annotation:
     )
 
 
-def _gold(**rows: tuple[str, set[str]]) -> dict[str, GoldRow]:
-    return {
-        sid: GoldRow.model_validate({"sentence_id": sid, "level": level, "refs": refs})
-        for sid, (level, refs) in rows.items()
-    }
-
-
 ANNOTATION = _annotation(
     [
         [
@@ -71,79 +51,6 @@ ANNOTATION = _annotation(
         ],
     ]
 )
-GOLD = _gold(
-    p1s1=("full", {"r1"}),
-    p1s2=("full", {"r1"}),
-    p1s3=("none", set()),
-    p2s1=("full", {"r1"}),
-)
-
-
-def test_sentence_scores_require_matching_ref_and_ignore_unlabelled():
-    score = score_sentences(ANNOTATION, GOLD, FULL, GOLD_FULL)
-    assert (score.tp, score.system, score.gold) == (1, 2, 3)
-    assert score.precision == pytest.approx(1 / 2)
-    assert score.recall == pytest.approx(1 / 3)
-
-
-def test_any_relevant_counts_partial_on_both_sides():
-    score = score_sentences(ANNOTATION, GOLD, ANY_RELEVANT, GOLD_ANY)
-    assert (score.tp, score.system, score.gold) == (1, 3, 3)
-
-
-def test_paragraph_scores_compare_ref_sets_over_labelled_sentences_only():
-    score = score_paragraphs(ANNOTATION, GOLD, FULL, GOLD_FULL)
-    # 段落 1：系統 {r1, r2}、人工 {r1} → TP 1；段落 2：系統 {}（p2s2 未標註）、人工 {r1}
-    assert (score.tp, score.system, score.gold) == (1, 2, 2)
-
-
-def test_score_without_positives_is_undefined_not_zero():
-    annotation = _annotation([[_result("p1s1")]])
-    score = score_sentences(annotation, _gold(p1s1=("none", set())), FULL, GOLD_FULL)
-    assert score.precision is None
-    assert score.recall is None
-
-
-def test_cohen_kappa():
-    a = _gold(s1=("full", {"r1"}), s2=("none", set()), s3=("partial", {"r1"}), s4=("none", set()))
-    assert cohen_kappa(a, a) == pytest.approx(1.0)
-    b = _gold(s1=("full", {"r1"}), s2=("none", set()), s3=("none", set()), s4=("none", set()))
-    assert 0 < (cohen_kappa(a, b) or 0) < 1
-    assert cohen_kappa(a, {}) is None
-    same = _gold(s1=("none", set()), s2=("none", set()))
-    assert cohen_kappa(same, same) is None  # 只用單一標籤，kappa 無定義
-
-
-def test_read_gold_skips_blank_rows_and_validates(tmp_path: Path):
-    path = tmp_path / "g.csv"
-    base = {"sentence_id": "", "gold": "", "gold_refs": ""}
-    write_label_sheet(
-        [
-            {**base, "sentence_id": "a", "gold": "FULL", "gold_refs": "r1; r2"},
-            {**base, "sentence_id": "b", "gold": "none"},
-            {**base, "sentence_id": "c"},  # 未標註
-        ],
-        path,
-    )
-    gold = read_gold(path)
-    assert set(gold) == {"a", "b"}
-    assert gold["a"].refs == frozenset({"r1", "r2"})
-
-    write_label_sheet([{**base, "sentence_id": "a", "gold": "full"}], path)  # 缺 gold_refs
-    with pytest.raises(ValueError, match="gold_refs"):
-        read_gold(path)
-    write_label_sheet([{**base, "sentence_id": "a", "gold": "maybe"}], path)
-    with pytest.raises(ValueError, match="gold must be one of"):
-        read_gold(path)
-    write_label_sheet(
-        [
-            {**base, "sentence_id": "a", "gold": "none"},
-            {**base, "sentence_id": "a", "gold": "none"},
-        ],
-        path,
-    )
-    with pytest.raises(ValueError, match="duplicate sentence_id"):
-        read_gold(path)
 
 
 def test_sample_is_stratified_deterministic_and_in_body_order():
@@ -185,7 +92,7 @@ def test_label_sheet_roundtrip_keeps_chinese(tmp_path: Path):
         assert next(csv.DictReader(f))["sentence"] == "中文句子。"
 
 
-def test_cli_sheet_then_eval_end_to_end(tmp_path: Path):
+def test_cli_sheet_writes_the_sheet_and_strata(tmp_path: Path):
     from typer.testing import CliRunner
 
     from factcheck.cli import app
@@ -201,88 +108,7 @@ def test_cli_sheet_then_eval_end_to_end(tmp_path: Path):
     assert result.exit_code == 0, result.output
     with sheet_path.open(encoding="utf-8-sig", newline="") as f:
         assert len(list(csv.DictReader(f))) == 4
-
-    gold_path = tmp_path / "gold.csv"
-    base = {"sentence_id": "", "gold": "", "gold_refs": ""}
-    write_label_sheet(
-        [
-            {**base, "sentence_id": "p1s1", "gold": "full", "gold_refs": "r1"},
-            {**base, "sentence_id": "p1s2", "gold": "full", "gold_refs": "r1"},
-            {**base, "sentence_id": "p2s1", "gold": "full", "gold_refs": "r1"},
-        ],
-        gold_path,
-    )
-    args = ["eval", "--annotations", str(annotations), "--gold", str(gold_path)]
-    ok = runner.invoke(app, args)
-    assert ok.exit_code == 0, ok.output
-    assert "precision=0.50" in ok.output
-    assert runner.invoke(app, [*args, "--min-precision", "0.4"]).exit_code == 0
-    assert runner.invoke(app, [*args, "--min-precision", "0.9"]).exit_code == 1
-
-    write_label_sheet(
-        [{**base, "sentence_id": "p1s1", "gold": "full", "gold_refs": "nope"}], gold_path
-    )
-    assert runner.invoke(app, args).exit_code == 2
-
-
-def test_weighting_reweights_strata_to_estimate_the_whole_article():
-    """審查發現：各層等量抽樣沒有加權，precision／recall 會被抽樣設計扭曲。"""
-    annotation = _annotation(
-        [
-            [
-                _result("a1", ("r1", Label.SUPPORTED)),  # supported 層：母體 2，抽 1
-                _result("n1"),  # none 層：母體 8，抽 2（其中 n1 其實有來源 → 系統漏掉）
-                _result("n2"),
-            ]
-        ]
-    )
-    gold = _gold(a1=("full", {"r1"}), n1=("full", {"r1"}), n2=("none", set()))
-    unweighted = score_sentences(annotation, gold, FULL, GOLD_FULL)
-    assert unweighted.recall == pytest.approx(1 / 2)  # 不加權：抽到 1 個命中、1 個漏掉
-
-    meta = SampleMeta(
-        population={"supported": 2, "partial": 0, "none": 8},
-        sampled={"a1": "supported", "n1": "none", "n2": "none"},
-    )
-    weights = weights_from_meta(meta)
-    assert weights == {"a1": 2.0, "n1": 4.0, "n2": 4.0}
-    weighted = score_sentences(annotation, gold, FULL, GOLD_FULL, weights)
-    # 估計母體：命中 2 句；漏掉 4 句 → recall = 2 / (2 + 4)
-    assert weighted.recall == pytest.approx(2 / 6)
-    assert weighted.precision == pytest.approx(1.0)
-
-
-def test_cli_eval_with_strata_and_stray_ids(tmp_path: Path):
-    from typer.testing import CliRunner
-
-    from factcheck.cli import app
-
-    annotations = tmp_path / "annotations.json"
-    annotations.write_text(ANNOTATION.model_dump_json(), encoding="utf-8")
-    runner = CliRunner()
-    sheet_path = tmp_path / "sheet.csv"
-    assert (
-        runner.invoke(
-            app, ["sheet", "--annotations", str(annotations), "--out", str(sheet_path), "--n", "5"]
-        ).exit_code
-        == 0
-    )
-    strata_path = tmp_path / "sheet.strata.json"
-    assert strata_path.exists()
-
-    gold_path = tmp_path / "gold.csv"
-    base = {"sentence_id": "", "gold": "", "gold_refs": ""}
-    write_label_sheet(
-        [{**base, "sentence_id": "p1s1", "gold": "full", "gold_refs": "r1"}], gold_path
-    )
-    args = ["eval", "--annotations", str(annotations), "--gold", str(gold_path)]
-    weighted = runner.invoke(app, [*args, "--strata", str(strata_path)])
-    assert weighted.exit_code == 0, weighted.output
-    assert "weighted by stratum" in weighted.output
-    assert "--strata not given" in runner.invoke(app, args).output
-
-    write_label_sheet([{**base, "sentence_id": "zzz", "gold": "none"}], gold_path)
-    assert runner.invoke(app, args).exit_code == 2  # 不屬於這份 annotations 的句子
+    assert (tmp_path / "sheet.strata.json").exists()
 
 
 def test_cli_sheet_with_nothing_to_sample_exits_cleanly(tmp_path: Path):
@@ -298,3 +124,37 @@ def test_cli_sheet_with_nothing_to_sample_exits_cleanly(tmp_path: Path):
     )
     assert result.exit_code == 2
     assert "Cannot create label sheet" in result.output
+
+
+def test_cli_eval_prints_one_recall_and_precision(tmp_path: Path):
+    from typer.testing import CliRunner
+
+    from factcheck.cli import app
+
+    refs = tmp_path / "refs"
+    refs.mkdir()
+    text = "Intro text here. Merchants keep their own customers and brand. Outro."
+    (refs / "r1.md").write_text(text, encoding="utf-8")
+    quote = "Merchants keep their own customers"
+    start = text.index(quote)
+    cited: dict[str, object] = {"label": "full", "single_passage_full": True}
+    cited["citations"] = [{"ref": "r1", "quote": quote, "alone": True}]
+    golden = tmp_path / "golden.json"
+    golden.write_text(
+        json.dumps({"sentences": [{"id": "p1s1", **cited}, {"id": "p1s2", **cited}]}),
+        encoding="utf-8",
+    )
+    right, wrong = (_result(sid, ("r1", Label.SUPPORTED)) for sid in ("p1s1", "p1s2"))
+    right.judgements[0].span = (start, start + len(quote))
+    wrong.judgements[0].span = (0, 10)  # right source, wrong passage
+    annotations = tmp_path / "annotations.json"
+    annotations.write_text(_annotation([[right, wrong]]).model_dump_json(), encoding="utf-8")
+
+    runner = CliRunner()
+    args = ["eval", "--annotations", str(annotations), "--golden", str(golden)]
+    ok = runner.invoke(app, args)
+    assert ok.exit_code == 0, ok.output
+    assert "Recall=0.50 (1/2 citations), precision=0.50 (1/2 system citations)" in ok.output
+    assert ok.output.count("precision=") == 1
+    assert runner.invoke(app, [*args, "--min-recall", "0.4"]).exit_code == 0
+    assert runner.invoke(app, [*args, "--min-recall", "0.9"]).exit_code == 1

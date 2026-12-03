@@ -72,7 +72,7 @@ Exit codes: `0` ok, `1` some calls failed or references were skipped (results in
 PYTHONUTF8=1 PYTHONPATH=src python -m factcheck.cli eval \
   --annotations out/shopify/annotations.json --golden examples/shopify/golden.json
 ```
-No LLM needed. Prints precision / recall per source, strict score, citation hit rate and more; misjudged sentences go to `errors.csv` with a category.
+No LLM needed. Prints recall (golden citations found / all golden citations) and precision (golden citations found / citations the system made). Found: for that very sentence, the right source and a quote (full or partial) that overlaps the golden passage; each quote counts for one citation. Sentences without a golden citation are ignored. Missed citations go to `errors.csv` with a category.
 
 To tune retrieval without the LLM, `probe` tries every combination of comma-separated values:
 ```bash

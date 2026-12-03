@@ -3,14 +3,11 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
-from typing import get_args
 
 from factcheck.module.app.text import locate_quote
 from factcheck.module.models import (
     Annotation,
     GoldCitation,
-    GoldLevel,
-    GoldRow,
     GoldSentence,
     ManualRef,
     Reference,
@@ -146,10 +143,6 @@ def write_sample_meta(meta: SampleMeta, path: Path) -> None:
     path.write_text(meta.model_dump_json(indent=2), encoding="utf-8")
 
 
-def read_sample_meta(path: Path) -> SampleMeta:
-    return SampleMeta.model_validate_json(path.read_text(encoding="utf-8"))
-
-
 def write_label_sheet(rows: list[dict[str, str]], path: Path) -> None:
     if not rows:
         raise ValueError("No sentences to sample (body has no paragraphs, or --n is 0)")
@@ -161,44 +154,13 @@ def write_label_sheet(rows: list[dict[str, str]], path: Path) -> None:
 
 
 def write_errors(rows: list[dict[str, str]], path: Path) -> None:
-    """errors.csv of `eval --golden`: one row per misjudged sentence, for reading by hand."""
+    """errors.csv of `eval --golden`: one row per missed citation, for reading by hand."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding=SHEET_ENCODING, newline="") as f:
         if rows:
             writer = csv.DictWriter(f, fieldnames=list(rows[0]))
             writer.writeheader()
             writer.writerows(rows)
-
-
-def read_gold(path: Path) -> dict[str, GoldRow]:
-    """Read the label sheet. Rows with an empty `gold` column are treated as unlabeled and skipped;
-    when gold is full / partial, `gold_refs` (reference ids separated by ;) must not be empty."""
-    levels = get_args(GoldLevel)
-    gold: dict[str, GoldRow] = {}
-    with path.open(encoding=SHEET_ENCODING, newline="") as f:
-        for line_no, row in enumerate(csv.DictReader(f), start=2):
-            level = (row.get("gold") or "").strip().lower()
-            if not level:
-                continue
-            sentence_id = (row.get("sentence_id") or "").strip()
-            if level not in levels:
-                raise ValueError(
-                    f"{path.name} line {line_no}: gold must be one of "
-                    f"{'/'.join(levels)}, got {level!r}"
-                )
-            refs = frozenset(
-                r.strip() for r in (row.get("gold_refs") or "").split(";") if r.strip()
-            )
-            if level != "none" and not refs:
-                raise ValueError(
-                    f"{path.name} line {line_no}: gold_refs must not be empty when gold={level}"
-                )
-            if sentence_id in gold:
-                raise ValueError(f"{path.name} line {line_no}: duplicate sentence_id {sentence_id}")
-            gold[sentence_id] = GoldRow.model_validate(
-                {"sentence_id": sentence_id, "level": level, "refs": refs}
-            )
-    return gold
 
 
 def read_golden(path: Path, refs_dir: Path) -> dict[str, GoldSentence]:

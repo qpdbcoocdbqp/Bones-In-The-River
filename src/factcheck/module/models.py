@@ -104,15 +104,6 @@ class SampleMeta(BaseModel):
 GoldLevel = Literal["full", "partial", "none"]
 
 
-class GoldRow(BaseModel):
-    """Human label: whether the sentence is fully supported / partially related / unsourced in the
-    given references, and by which."""
-
-    sentence_id: str
-    level: GoldLevel
-    refs: frozenset[str] = frozenset()
-
-
 class GoldCitation(BaseModel):
     """One quote of golden.json, located in the reference text."""
 
@@ -130,19 +121,6 @@ class GoldSentence(BaseModel):
     single_passage_full: bool = False  # one passage alone does (the only kind `mark` outputs)
     citations: list[GoldCitation] = Field(default_factory=list)
     note: str = ""
-
-    def row(self) -> GoldRow:
-        """As a golden.single.csv row: full only if one passage alone supports the sentence."""
-        if self.single_passage_full:
-            return GoldRow(
-                sentence_id=self.id,
-                level="full",
-                refs=frozenset(c.ref for c in self.citations if c.alone),
-            )
-        level: GoldLevel = "partial" if self.label == "full" else self.label
-        return GoldRow(
-            sentence_id=self.id, level=level, refs=frozenset(c.ref for c in self.citations)
-        )
 
 
 class RefResult(BaseModel):

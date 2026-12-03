@@ -14,19 +14,8 @@ from .module.app.render import to_markdown
 from .module.app.sheet import sample_meta, sheet_rows
 from .module.app.text import parse_body
 from .module.cite.annotate import annotate
-from .module.cite.citations import CATEGORIES, CitationReport, score_citations
-from .module.cite.evaluate import (
-    ANY_RELEVANT,
-    FULL,
-    GOLD_ANY,
-    GOLD_FULL,
-    Score,
-    cohen_kappa,
-    score_paragraphs,
-    score_sentences,
-    sentence_ids,
-    weights_from_meta,
-)
+from .module.cite.citations import score_citations
+from .module.cite.evaluate import sentence_ids
 from .module.cite.probe import NoLLM, score_plan
 from .module.cite.retrieval import RetrievalVerifier
 from .module.cite.staged import StagedVerifier
@@ -37,9 +26,7 @@ from .module.refer.io import (
     load_annotation,
     load_body,
     load_references,
-    read_gold,
     read_golden,
-    read_sample_meta,
     screen_references,
     write_errors,
     write_label_sheet,
@@ -423,161 +410,63 @@ def sheet(
     typer.echo(f"Sampling info (for weighting in eval --strata): {meta_path}")
 
 
-def _fmt(score: Score) -> str:
-    def pct(value: float | None) -> str:
-        return "n/a" if value is None else f"{value:.2f}"
-
-    return (
-        f"precision={pct(score.precision)} recall={pct(score.recall)} "
-        f"(TP={score.tp:.1f}, system positive={score.system:.1f}, gold positive={score.gold:.1f})"
-    )
-
-
 def _pct(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.2f}"
-
-
-def _report_citations(report: CitationReport) -> None:
-    by_id, strict = report.by_id, report.strict
-    typer.echo(
-        f"Full (golden single passage), by source id: precision={_pct(by_id.precision)} "
-        f"recall={_pct(by_id.recall)} (TP={report.tp_id}, system={report.system_full}, "
-        f"gold={report.gold_full})"
-    )
-    typer.echo(
-        f"Full, strict (source and passage both right): precision={_pct(strict.precision)} "
-        f"recall={_pct(strict.recall)} (TP={report.tp_strict})"
-    )
-    typer.echo(
-        f"Citation hit rate: {_pct(report.hit_rate)}; quote chars precision="
-        f"{_pct(report.char_precision)} recall={_pct(report.char_recall)} "
-        f"F1={_pct(report.char_f1)}"
-    )
-    if report.retrieval_pairs:
-        typer.echo(
-            f"Retrieval: gold passages shown to the judge {report.retrieval_shown}/"
-            f"{report.retrieval_pairs} = {_pct(report.retrieval_recall)}"
-        )
-    typer.echo("Sentences by category: " + ", ".join(f"{c}={report.counts[c]}" for c in CATEGORIES))
 
 
 @app.command("eval")
 def evaluate_command(
     annotations: Annotated[Path, typer.Option(help="annotations.json produced by mark")],
-    gold: Annotated[
-        Path | None, typer.Option(help="Filled-in label sheet CSV (or use --golden)")
-    ] = None,
-    golden_json: Annotated[
-        Path | None,
-        typer.Option(
-            "--golden",
-            help="golden.json with verbatim quotes: adds citation-level metrics and errors.csv "
-            "(labels follow golden.single.csv)",
-        ),
-    ] = None,
+    golden_json: Annotated[Path, typer.Option("--golden", help="golden.json with verbatim quotes")],
     refs: Annotated[
-        Path | None, typer.Option(help="With --golden: reference folder (default: next to it)")
+        Path | None, typer.Option(help="Reference folder (default: next to golden.json)")
     ] = None,
     errors_csv: Annotated[
         Path | None,
         typer.Option(
-            "--errors",
-            help="With --golden: where to write errors.csv (default: next to annotations.json)",
+            "--errors", help="Where to write errors.csv (default: next to annotations.json)"
         ),
     ] = None,
-    gold2: Annotated[Path | None, typer.Option(help="Second annotator CSV, for agreement")] = None,
-    min_precision: Annotated[
-        float | None, typer.Option(help="Threshold: sentence-level precision of full support")
-    ] = None,
-    min_recall: Annotated[
-        float | None, typer.Option(help="Threshold: sentence-level recall of full support")
-    ] = None,
-    strata: Annotated[
-        Path | None,
-        typer.Option(
-            help="The .strata.json from sheet; if given, sentence-level metrics are weighted "
-            "(recommended)"
-        ),
-    ] = None,
+    min_precision: Annotated[float | None, typer.Option(help="Threshold: precision")] = None,
+    min_recall: Annotated[float | None, typer.Option(help="Threshold: recall")] = None,
 ) -> None:
-    """Evaluate precision / recall against human labels.
+    """Recall: golden citations found / all golden citations. Precision: golden citations
+    found / quotes the system cited. Only sentences golden.json has a citation for count.
+    Found: the right source AND a quote that overlaps the golden passage.
 
     With thresholds, pass/fail is decided (exit code 1 on failure).
     """
     annotation = load_annotation(annotations)
-    golden = None
-    if golden_json is not None:
-        try:
-            golden = read_golden(golden_json, refs or golden_json.parent / "refs")
-        except (OSError, ValueError, KeyError) as exc:
-            typer.echo(f"Cannot read golden: {exc!r}", err=True)
-            raise typer.Exit(code=2) from exc
-        shown = sentence_ids(annotation)  # a windowed run holds only some sentences
-        labels = {sid: g.row() for sid, g in golden.items() if sid in shown}
-        golden = {sid: g for sid, g in golden.items() if sid in shown}
-    elif gold is not None:
-        labels = read_gold(gold)
-    else:
-        typer.echo("Give --gold or --golden", err=True)
-        raise typer.Exit(code=2)
-    unknown = {r for row in labels.values() for r in row.refs} - set(annotation.meta.ref_ids)
+    try:
+        golden = read_golden(golden_json, refs or golden_json.parent / "refs")
+    except (OSError, ValueError, KeyError) as exc:
+        typer.echo(f"Cannot read golden: {exc!r}", err=True)
+        raise typer.Exit(code=2) from exc
+    shown = sentence_ids(annotation)  # a windowed run holds only some sentences
+    golden = {sid: g for sid, g in golden.items() if sid in shown}
+    unknown = {c.ref for g in golden.values() for c in g.citations} - set(annotation.meta.ref_ids)
     if unknown:
-        typer.echo(f"gold_refs contains unknown reference ids: {sorted(unknown)}", err=True)
+        typer.echo(f"golden cites unknown reference ids: {sorted(unknown)}", err=True)
         raise typer.Exit(code=2)
-    stray = sorted(labels.keys() - sentence_ids(annotation))
-    if stray:
-        typer.echo(
-            "Label sheet has sentence_ids not in this annotations.json "
-            f"(possibly a different parse): {stray[:5]}...",
-            err=True,
-        )
-        raise typer.Exit(code=2)
-    weights = None
-    if golden is not None:
-        if strata is not None:
-            typer.echo("--strata does not apply to --golden (every sentence is labeled)", err=True)
-            raise typer.Exit(code=2)
-    elif strata is None:
-        typer.echo(
-            "WARNING: --strata not given: the sheet is stratified, so the numbers below describe "
-            "only the sampled sentences, not the whole article."
-        )
-    else:
-        weights = weights_from_meta(read_sample_meta(strata))
-        if labels.keys() - weights.keys():
-            typer.echo(
-                "Labeled sentences are missing from the sampling info, cannot weight", err=True
-            )
-            raise typer.Exit(code=2)
-        typer.echo(
-            "Sentence-level metrics are weighted by stratum (whole-article estimate); "
-            "paragraph-level metrics are unweighted."
-        )
     meta = annotation.meta
-    typer.echo(f"Labeled {len(labels)} sentences; model {meta.model}, prompt {meta.prompt_version}")
-    full = score_sentences(annotation, labels, FULL, GOLD_FULL, weights)
-    typer.echo(f"Full support, per sentence: {_fmt(full)}")
-    full_paragraph = score_paragraphs(annotation, labels, FULL, GOLD_FULL)
-    typer.echo(f"Full support, per paragraph: {_fmt(full_paragraph)}")
-    any_sentence = score_sentences(annotation, labels, ANY_RELEVANT, GOLD_ANY, weights)
-    typer.echo(f"Any relevance, per sentence: {_fmt(any_sentence)}")
-    any_paragraph = score_paragraphs(annotation, labels, ANY_RELEVANT, GOLD_ANY)
-    typer.echo(f"Any relevance, per paragraph: {_fmt(any_paragraph)}")
-    if golden is not None:
-        report = score_citations(annotation, golden)
-        _report_citations(report)
-        path = errors_csv or annotations.parent / "errors.csv"
-        write_errors([asdict(e) for e in report.errors], path)
-        typer.echo(f"Wrote {len(report.errors)} misjudged sentences to {path}")
+    report = score_citations(annotation, golden)
+    typer.echo(
+        f"Labeled {report.labeled} sentences; model {meta.model}, prompt {meta.prompt_version}"
+    )
+    typer.echo(
+        f"Recall={_pct(report.recall)} ({report.found}/{report.citations} citations), "
+        f"precision={_pct(report.precision)} "
+        f"({report.found}/{report.system_citations} system citations)"
+    )
+    path = errors_csv or annotations.parent / "errors.csv"
+    write_errors([asdict(e) for e in report.errors], path)
+    typer.echo(f"Wrote {len(report.errors)} missed citations to {path}")
     if meta.elapsed_s is not None or meta.usage:
         typer.echo(
             f"Cost: {meta.calls} verifier calls, {meta.elapsed_s}s; "
             + ", ".join(f"{k}={v:g}" for k, v in meta.usage.items())
         )
-    if gold2 is not None:
-        kappa = cohen_kappa(labels, read_gold(gold2))
-        typer.echo("Annotator agreement kappa: " + ("n/a" if kappa is None else f"{kappa:.2f}"))
-    checks = (("precision", full.precision, min_precision), ("recall", full.recall, min_recall))
+    checks = (("precision", report.precision, min_precision), ("recall", report.recall, min_recall))
     failed = [
         name
         for name, value, floor in checks
@@ -626,8 +515,8 @@ def probe(
     rerank: Annotated[bool, typer.Option(help="Use RERANK_MODEL if set")] = True,
     cache_dir: Annotated[Path, typer.Option(help="Embedding / rerank cache")] = DEFAULT_CACHE_DIR,
 ) -> None:
-    """Stages A-C without the LLM: for each retrieval setting, the share of golden single-passage
-    quotes the judge would see, and how many pairs and characters it would read."""
+    """Stages A-C without the LLM: for each retrieval setting, the share of golden
+    citations the judge would see, and how many pairs and characters it would read."""
     try:
         vector_cache = DiskCache(cache_dir / "embed.sqlite3")
         embedder = OpenAICompatEmbedder(env_file=env_file, cache=vector_cache)
@@ -678,7 +567,7 @@ def probe(
         except LLMError as exc:
             typer.echo(f"Embedding failed: {exc}", err=True)
             raise typer.Exit(code=2) from exc
-        result = score_plan(plans, sentences, references, golden)
+        result = score_plan(plans, sentences, golden)
         typer.echo(
             f"{chars:>13} {n_refs or 'all':>8} {k_recall:>8} {k_top:>5} {padding:>3} "
             f"{'none' if threshold is None else threshold:>9} | {_pct(result.kept_rate):>4} "

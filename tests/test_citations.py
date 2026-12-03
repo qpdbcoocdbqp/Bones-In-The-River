@@ -1,17 +1,14 @@
 import json
+from collections import Counter
 
 from factcheck.module.cite.citations import (
-    CORRECT,
-    FALSE_POSITIVE,
     MISSED_JUDGEMENT,
     MISSED_RETRIEVAL,
     OVER_STRICT,
+    SHARED_QUOTE,
     UNLOCATED,
     WRONG_PASSAGE,
-    WRONG_SOURCE,
-    intersection_length,
     score_citations,
-    union_length,
 )
 from factcheck.module.models import (
     Annotation,
@@ -26,6 +23,10 @@ from factcheck.module.models import (
     SentenceResult,
 )
 from factcheck.module.refer.io import read_golden
+
+
+def _counts(report):
+    return Counter(e.category for e in report.errors)
 
 
 def _judgement(sid, ref, label=Label.SUPPORTED, span=None, note="", shown=None):
@@ -64,61 +65,107 @@ def _full(sid, ref="r1", span=(100, 150)) -> GoldSentence:
     )
 
 
-def test_span_arithmetic():
-    assert union_length([(0, 10), (5, 20), (30, 31)]) == 21
-    assert intersection_length([(0, 10), (5, 20)], [(15, 40)]) == 5
-    assert intersection_length([(0, 5)], [(5, 9)]) == 0
-
-
 def test_correct_quote_overlapping_gold_counts_as_strict_hit():
     annotation = _annotation(("s1", [_judgement("s1", "r1", span=(120, 170))]))
     report = score_citations(annotation, {"s1": _full("s1")})
-    assert report.counts[CORRECT] == 1 and report.tp_strict == 1 and report.tp_id == 1
-    assert report.char_precision == 30 / 50 and report.char_recall == 30 / 50
+    assert report.precision == 1.0 and report.recall == 1.0
     assert report.errors == []
 
 
-def test_right_source_wrong_passage_is_id_hit_but_not_strict():
+def test_right_source_wrong_passage_is_not_a_hit():
     annotation = _annotation(("s1", [_judgement("s1", "r1", span=(500, 560))]))
     report = score_citations(annotation, {"s1": _full("s1")})
-    assert report.counts[WRONG_PASSAGE] == 1
-    assert report.by_id.recall == 1.0 and report.strict.recall == 0.0
-    assert report.hit_rate == 0.0
+    assert _counts(report)[WRONG_PASSAGE] == 1
+    assert report.precision == 0.0 and report.recall == 0.0
 
 
-def test_wrong_source_and_false_positive():
+def test_quote_that_only_touches_the_gold_passage_is_not_a_hit():
+    annotation = _annotation(("s1", [_judgement("s1", "r1", span=(50, 100))]))
+    assert score_citations(annotation, {"s1": _full("s1")}).found == 0
+
+
+def test_sentence_without_citation_is_not_labeled():
+    none = {"s1": GoldSentence(id="s1", label="none")}
+    annotation = _annotation(("s1", [_judgement("s1", "r1", span=(0, 40))]))
+    report = score_citations(annotation, none)
+    assert (report.citations, report.system_citations, report.errors) == (0, 0, [])
+    assert report.precision is None and report.recall is None
+
+
+def test_wrong_source_counts_against_precision_and_uncited_only_against_recall():
     annotation = _annotation(
-        ("s1", [_judgement("s1", "r2", span=(0, 40))]),
-        ("s2", [_judgement("s2", "r1", span=(0, 40))]),
+        ("s1", [_judgement("s1", "r1", span=(120, 170))]),
+        ("s2", [_judgement("s2", "r2", span=(0, 40))]),
+        ("s3", [_judgement("s3", "r1", label=Label.NOT_ENOUGH_INFO, shown=[(0, 400)])]),
     )
-    gold = {"s1": _full("s1"), "s2": GoldSentence(id="s2", label="none")}
-    report = score_citations(annotation, gold)
-    assert report.counts[WRONG_SOURCE] == 1 and report.counts[FALSE_POSITIVE] == 1
-    assert report.system_full == 2 and report.gold_full == 1
+    report = score_citations(annotation, {sid: _full(sid) for sid in ("s1", "s2", "s3")})
+    assert (report.found, report.citations) == (1, 3)
+    assert report.system_citations == 2 and report.precision == 0.5
+    assert _counts(report) == {MISSED_RETRIEVAL: 1, MISSED_JUDGEMENT: 1}
 
 
-def test_multi_passage_full_is_not_single_full():
+def test_recall_counts_every_citation_of_a_sentence():
     gold = GoldSentence(
         id="s1",
-        label="full",
-        single_passage_full=False,
-        citations=[GoldCitation(ref="r1", quote="g", span=(0, 10))],
+        label="partial",
+        citations=[
+            GoldCitation(ref="r1", quote="g", span=(0, 10)),
+            GoldCitation(ref="r1", quote="h", span=(300, 310)),
+            GoldCitation(ref="r2", quote="i", span=(50, 60)),
+            GoldCitation(ref="r2", quote="j", span=None),
+        ],
     )
-    annotation = _annotation(("s1", [_judgement("s1", "r1", span=(0, 10))]))
-    assert score_citations(annotation, {"s1": gold}).counts[FALSE_POSITIVE] == 1
-    assert gold.row().level == "partial"
+    cited = [
+        _judgement("s1", "r1", span=(5, 8)),
+        _judgement("s1", "r2", label=Label.PARTIAL, span=(55, 80)),
+    ]
+    report = score_citations(_annotation(("s1", cited)), {"s1": gold})
+    assert (report.found, report.citations) == (2, 4)
+    assert report.precision == 1.0  # both system quotes are right
+    assert _counts(report) == {WRONG_PASSAGE: 1, UNLOCATED: 1}
 
 
-def test_downgraded_by_recheck_is_over_strict():
-    partial = _judgement("s1", "r1", label=Label.PARTIAL, span=(100, 150), note="Missing: x")
+def test_every_wrong_quote_of_a_sentence_lowers_precision():
+    cited = [_judgement("s1", "r1", span=(0, 10)), _judgement("s1", "r2", span=(0, 10))]
+    report = score_citations(_annotation(("s1", cited)), {"s1": _cites("s1", (0, 10))})
+    assert report.recall == 1.0 and report.precision == 0.5
+
+
+def _cites(sid, *spans):
+    return GoldSentence(
+        id=sid,
+        label="partial",
+        citations=[GoldCitation(ref="r1", quote="g", span=span) for span in spans],
+    )
+
+
+def test_one_quote_finds_only_one_citation():
+    annotation = _annotation(("s1", [_judgement("s1", "r1", span=(0, 100))]))
+    report = score_citations(annotation, {"s1": _cites("s1", (10, 20), (50, 60))})
+    assert (report.found, report.citations) == (1, 2)
+    assert _counts(report) == {SHARED_QUOTE: 1}
+
+
+def test_matching_finds_as_many_citations_as_possible():
+    wide, narrow = (0, 100), (10, 20)  # citation 1 fits both quotes, citation 2 only the wide one
+    cited = [_judgement("s1", "r1", span=wide), _judgement("s1", "r1", span=narrow)]
+    report = score_citations(_annotation(("s1", cited)), {"s1": _cites("s1", (10, 20), (50, 60))})
+    assert (report.found, report.citations) == (2, 2)
+
+
+def test_same_passage_must_be_found_for_each_sentence():
+    annotation = _annotation(("s1", [_judgement("s1", "r1", span=(0, 10))]), ("s2", []))
+    gold = {sid: _cites(sid, (0, 10)) for sid in ("s1", "s2")}
+    report = score_citations(annotation, gold)
+    assert (report.found, report.citations) == (1, 2)
+
+
+def test_quote_dropped_by_recheck_is_over_strict():
     dropped = _judgement(
-        "s2", "r1", label=Label.NOT_ENOUGH_INFO, note="Recheck: the quote is unrelated"
+        "s1", "r1", label=Label.NOT_ENOUGH_INFO, note="Recheck: the quote is unrelated"
     )
-    report = score_citations(
-        _annotation(("s1", [partial]), ("s2", [dropped])),
-        {"s1": _full("s1"), "s2": _full("s2")},
-    )
-    assert report.counts[OVER_STRICT] == 2
+    report = score_citations(_annotation(("s1", [dropped])), {"s1": _full("s1")})
+    assert _counts(report)[OVER_STRICT] == 1
 
 
 def test_missed_retrieval_vs_missed_judgement():
@@ -129,8 +176,7 @@ def test_missed_retrieval_vs_missed_judgement():
         _annotation(("s1", [not_shown]), ("s2", [shown]), ("s3", [whole])),
         {sid: _full(sid) for sid in ("s1", "s2", "s3")},
     )
-    assert report.counts[MISSED_RETRIEVAL] == 1 and report.counts[MISSED_JUDGEMENT] == 2
-    assert (report.retrieval_shown, report.retrieval_pairs) == (1, 2)
+    assert _counts(report)[MISSED_RETRIEVAL] == 1 and _counts(report)[MISSED_JUDGEMENT] == 2
 
 
 def test_read_golden_locates_quotes(tmp_path):
@@ -158,17 +204,16 @@ def test_read_golden_locates_quotes(tmp_path):
     loaded = read_golden(path, refs)
     span = loaded["p1s1"].citations[0].span
     assert span is not None and text[span[0] : span[1]] == "Merchants keep their own customers"
-    assert loaded["p1s1"].row().refs == {"r1"}
-    assert loaded["p1s2"].row().level == "none"
+    assert loaded["p1s1"].single_passage_full and loaded["p1s2"].label == "none"
 
 
-def test_unlocated_gold_quote_is_its_own_category_and_keeps_id_tp():
+def test_unlocated_gold_quote_is_its_own_category_and_not_a_hit():
     gold = {"s1": _full("s1", span=None), "s2": _full("s2", span=None)}
     annotation = _annotation(
         ("s1", [_judgement("s1", "r1", span=(0, 40))]),
         ("s2", [_judgement("s2", "r1", label=Label.NOT_ENOUGH_INFO, shown=[])]),
     )
     report = score_citations(annotation, gold)
-    assert report.counts[UNLOCATED] == 2
-    assert report.tp_id == 1 and report.tp_strict == 0
-    assert report.counts[MISSED_RETRIEVAL] == 0 and report.retrieval_pairs == 0
+    assert _counts(report)[UNLOCATED] == 2
+    assert report.found == 0
+    assert _counts(report)[MISSED_RETRIEVAL] == 0

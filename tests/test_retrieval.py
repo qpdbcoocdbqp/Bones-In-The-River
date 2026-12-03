@@ -224,6 +224,6 @@ def test_plan_shows_selection_without_calling_the_llm():
             ],
         )
     }
-    result = score_plan(plans, sentences, refs, golden)
+    result = score_plan(plans, sentences, golden)
     assert (result.gold_passages, result.kept, result.shown) == (1, 1, 1)
     assert result.pairs == 2  # one per sentence, after top_refs=1
