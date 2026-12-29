@@ -83,6 +83,7 @@ class RunMeta(BaseModel):
     calls: int = 0  # judge + recheck calls the verifier made (format retries not counted)
     errors: list[str] = Field(default_factory=list)
     elapsed_s: float | None = None  # wall time of annotate
+    window: tuple[int, int] | None = None  # (start, count) if only those sentences were checked
     usage: dict[str, float] = Field(
         default_factory=dict
     )  # client / embedder cost counters (requests, cache hits, tokens); see cli.mark
@@ -117,6 +118,7 @@ class GoldSentence(BaseModel):
     """One sentence of golden.json (examples/<name>/golden.json)."""
 
     id: str
+    sentence: str = ""  # its text when it was labeled; "" = golden.json does not say
     label: GoldLevel  # full = the citations together fully support the sentence
     single_passage_full: bool = False  # one passage alone does (the only kind `mark` outputs)
     citations: list[GoldCitation] = Field(default_factory=list)

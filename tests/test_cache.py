@@ -3,9 +3,9 @@ from types import SimpleNamespace
 import pytest
 from pydantic import BaseModel
 
-from factcheck.module.utils.cache import DiskCache
+from factcheck.module.utils.cache import DiskCache, cache_key
 from factcheck.module.utils.embed import HTTPReranker, OpenAICompatEmbedder
-from factcheck.module.utils.llm import OpenAICompatClient, complete_json
+from factcheck.module.utils.llm import LLMTransportError, OpenAICompatClient, complete_json
 
 
 class _Chat:
@@ -131,7 +131,7 @@ def test_embed_cache_key_changes_with_prefix(tmp_path, monkeypatch):
     assert fake.inputs == [["query: aa"]]  # new prefix, so not served from the old vector
 
 
-def test_rerank_cache_keeps_missing_scores(tmp_path, monkeypatch):
+def test_rerank_answer_without_every_score_is_an_error_and_not_cached(tmp_path, monkeypatch):
     cache = DiskCache(tmp_path / "embed.sqlite3")
     reranker = HTTPReranker("r", "http://x/v1", "k", cache=cache)
     calls = []
@@ -142,9 +142,68 @@ def test_rerank_cache_keeps_missing_scores(tmp_path, monkeypatch):
         return SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
 
     monkeypatch.setattr("factcheck.module.utils.embed.httpx.post", fake_post)
-    assert reranker.rerank("q", ["a", "b"]) == [0.5, float("-inf")]
-    assert reranker.rerank("q", ["a", "b"]) == [0.5, float("-inf")]
-    assert len(calls) == 1 and reranker.cache_hits == 1
+    for _ in range(2):
+        with pytest.raises(LLMTransportError, match="does not score"):
+            reranker.rerank("q", ["a", "b"])
+    assert len(calls) == 2 and reranker.cache_hits == 0
+
+
+def test_rerank_scores_cached_with_a_gap_are_asked_again(tmp_path, rerank_posts):
+    cache = DiskCache(tmp_path / "c.sqlite3")
+    cache.put(cache_key("rerank", "r", "q", ["a", "bb"]), b"[0.5, null]")  # an older version
+    reranker = HTTPReranker("r", "http://x/v1", "k", cache=cache)
+    assert [reranker.rerank("q", ["a", "bb"]) for _ in range(2)] == [[1, 2], [1, 2]]
+    assert (len(rerank_posts), reranker.cache_hits) == (1, 1)
+
+
+@pytest.fixture
+def rerank_posts(monkeypatch):
+    """Documents of every request sent; a document's score is its length."""
+    posts: list[list[str]] = []
+
+    def fake_post(url, json, headers, timeout):
+        posts.append(json["documents"])
+        results = [{"index": i, "relevance_score": len(d)} for i, d in enumerate(json["documents"])]
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"results": results})
+
+    monkeypatch.setattr("factcheck.module.utils.embed.httpx.post", fake_post)
+    return posts
+
+
+def test_rerank_cache_tag_separates_models_of_the_same_name(tmp_path, rerank_posts):
+    cache = DiskCache(tmp_path / "c.sqlite3")
+    for tag in ("", "v2"):
+        HTTPReranker("r", "http://x/v1", "k", cache=cache, cache_tag=tag).rerank("q", ["a"])
+    again = HTTPReranker("r", "http://x/v1", "k", cache=cache, cache_tag="v3")
+    again.rerank("q", ["a"])
+    assert len(rerank_posts) == 3 and again.cache_hits == 0
+    assert cache.get(cache_key("rerank", "r", "q", ["a"])) is not None  # no tag: the old key
+
+
+def test_rerank_per_passage_only_asks_for_new_passages(tmp_path, rerank_posts):
+    cache = DiskCache(tmp_path / "c.sqlite3")
+    reranker = HTTPReranker("r", "http://x/v1", "k", cache=cache, per_passage=True)
+    assert reranker.rerank("q", ["a", "bb"]) == [1, 2]
+    assert reranker.rerank("q", ["ccc", "bb", "a"]) == [3, 2, 1]
+    assert rerank_posts == [["a"], ["bb"], ["ccc"]]
+    assert (reranker.requests, reranker.cache_hits, reranker.documents) == (3, 2, 5)
+
+
+def test_rerank_per_passage_does_not_reuse_batch_scores(tmp_path, rerank_posts):
+    cache = DiskCache(tmp_path / "c.sqlite3")
+    HTTPReranker("r", "http://x/v1", "k", cache=cache).rerank("q", ["a"])
+    HTTPReranker("r", "http://x/v1", "k", cache=cache, per_passage=True).rerank("q", ["a"])
+    assert len(rerank_posts) == 2
+
+
+def test_embed_cache_tag_separates_models_of_the_same_name(tmp_path, monkeypatch):
+    path = tmp_path / "embed.sqlite3"
+    first, _ = _embedder(tmp_path, monkeypatch, DiskCache(path))
+    first.embed(["aa"])
+    monkeypatch.setenv("EMBED_CACHE_TAG", "v2")
+    second, fake = _embedder(tmp_path, monkeypatch, DiskCache(path))
+    second.embed(["aa"])
+    assert fake.inputs == [["aa"]]
 
 
 def test_disk_cache_round_trip(tmp_path):

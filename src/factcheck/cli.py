@@ -14,12 +14,18 @@ from .module.app.render import to_markdown
 from .module.app.sheet import sample_meta, sheet_rows
 from .module.app.text import parse_body
 from .module.cite.annotate import annotate
-from .module.cite.citations import score_citations
+from .module.cite.citations import CitationReport, check_same_article, score_citations
+from .module.cite.compare import Comparison, Difference, compare
 from .module.cite.evaluate import sentence_ids
+from .module.cite.facts import article_title
+from .module.cite.graph import KnowledgeGraph
+from .module.cite.index import passage_spans
 from .module.cite.probe import NoLLM, score_plan
 from .module.cite.retrieval import RetrievalVerifier
 from .module.cite.staged import StagedVerifier
+from .module.cite.triples import extract, read_triples, write_triples
 from .module.cite.verifier import LLMVerifier, Verifier
+from .module.models import Annotation, GoldSentence, RunMeta
 from .module.refer.fetch import BrowserFetcher, FetchError
 from .module.refer.io import (
     MIN_REF_CHARS,
@@ -163,6 +169,26 @@ def mark(
             "with the most similar passages (default: all)"
         ),
     ] = None,
+    graph: Annotated[
+        bool,
+        typer.Option(
+            help="With --retrieve: a knowledge graph of the references also votes on which "
+            "passages the LLM reads (no extra model calls)"
+        ),
+    ] = False,
+    triples: Annotated[
+        Path | None,
+        typer.Option(
+            help="With --retrieve: triples.jsonl written by 'triples'. Passages stating facts "
+            "close to those of the sentence get a vote too (one more LLM call per sentence)"
+        ),
+    ] = None,
+    max_quotes: Annotated[
+        int,
+        typer.Option(
+            min=1, help="Passages the LLM may cite per sentence and reference (1: only the best)"
+        ),
+    ] = 1,
     workers: Annotated[int, typer.Option(help="With --retrieve: parallel sentences")] = 4,
     cache: Annotated[
         bool,
@@ -189,8 +215,14 @@ def mark(
         ),
     ] = False,
 ) -> None:
+    if graph and not retrieve:
+        raise typer.BadParameter("--graph needs --retrieve (the default)")
+    if triples and not retrieve:
+        raise typer.BadParameter("--triples needs --retrieve (the default)")
     if staged and not retrieve:
         raise typer.BadParameter("--staged needs --retrieve (the default)")
+    if staged and max_quotes > 1:
+        raise typer.BadParameter("--max-quotes only applies without --staged")
     if not staged_recheck and not staged:
         raise typer.BadParameter("--no-staged-recheck only applies with --staged")
     embedder: OpenAICompatEmbedder | None = None
@@ -228,8 +260,12 @@ def mark(
                 "pad": pad,
                 "min_score": min_score,
                 "top_refs": top_refs,
+                "graph": graph,
+                "triples": read_triples(triples) if triples else (),
+                "title": article_title(load_body(body)) if triples else "",
                 "workers": workers,
                 "retries": retries,
+                "max_quotes": max_quotes,
                 "index_dir": cache_dir / "index" if cache else None,
             }
             if staged:
@@ -240,7 +276,11 @@ def mark(
                 verifier = RetrievalVerifier(client, embedder, reranker, **settings)
         else:
             verifier = LLMVerifier(
-                client, max_chars=max_chars, batch_size=batch_size, retries=retries
+                client,
+                max_chars=max_chars,
+                batch_size=batch_size,
+                retries=retries,
+                max_quotes=max_quotes,
             )
     except (LLMError, ImportError, ValueError, OSError, sqlite3.Error) as exc:
         typer.echo(f"Cannot create LLM backend: {exc}", err=True)
@@ -277,6 +317,8 @@ def mark(
         annotation.meta.usage |= {
             "rerank_requests": reranker.requests,
             "rerank_cache_hits": reranker.cache_hits,
+            "rerank_documents": reranker.documents,
+            "rerank_seconds": round(reranker.seconds, 1),
         }
     md_path, json_path = write_outputs(annotation, to_markdown(annotation), out)
     typer.echo(f"Wrote {md_path} and {json_path}")
@@ -437,19 +479,8 @@ def evaluate_command(
     With thresholds, pass/fail is decided (exit code 1 on failure).
     """
     annotation = load_annotation(annotations)
-    try:
-        golden = read_golden(golden_json, refs or golden_json.parent / "refs")
-    except (OSError, ValueError, KeyError) as exc:
-        typer.echo(f"Cannot read golden: {exc!r}", err=True)
-        raise typer.Exit(code=2) from exc
-    shown = sentence_ids(annotation)  # a windowed run holds only some sentences
-    golden = {sid: g for sid, g in golden.items() if sid in shown}
-    unknown = {c.ref for g in golden.values() for c in g.citations} - set(annotation.meta.ref_ids)
-    if unknown:
-        typer.echo(f"golden cites unknown reference ids: {sorted(unknown)}", err=True)
-        raise typer.Exit(code=2)
     meta = annotation.meta
-    report = score_citations(annotation, golden)
+    report = _score(annotation, _read_golden(golden_json, refs))
     typer.echo(
         f"Labeled {report.labeled} sentences; model {meta.model}, prompt {meta.prompt_version}"
     )
@@ -461,11 +492,8 @@ def evaluate_command(
     path = errors_csv or annotations.parent / "errors.csv"
     write_errors([asdict(e) for e in report.errors], path)
     typer.echo(f"Wrote {len(report.errors)} missed citations to {path}")
-    if meta.elapsed_s is not None or meta.usage:
-        typer.echo(
-            f"Cost: {meta.calls} verifier calls, {meta.elapsed_s}s; "
-            + ", ".join(f"{k}={v:g}" for k, v in meta.usage.items())
-        )
+    if cost := _cost(meta):
+        typer.echo(f"Cost: {cost}")
     checks = (("precision", report.precision, min_precision), ("recall", report.recall, min_recall))
     failed = [
         name
@@ -475,6 +503,94 @@ def evaluate_command(
     if failed:
         typer.echo(f"Below threshold: {', '.join(failed)}", err=True)
         raise typer.Exit(code=1)
+
+
+def _read_golden(path: Path, refs: Path | None) -> dict[str, GoldSentence]:
+    try:
+        return read_golden(path, refs or path.parent / "refs")
+    except (OSError, ValueError, KeyError) as exc:
+        typer.echo(f"Cannot read golden: {exc!r}", err=True)
+        raise typer.Exit(code=2) from exc
+
+
+def _score(annotation: Annotation, golden: dict[str, GoldSentence]) -> CitationReport:
+    try:
+        check_same_article(annotation, golden)
+    except ValueError as exc:
+        typer.echo(f"Cannot score: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    shown = sentence_ids(annotation)  # a windowed run holds only some sentences
+    golden = {sid: g for sid, g in golden.items() if sid in shown}
+    unknown = {c.ref for g in golden.values() for c in g.citations} - set(annotation.meta.ref_ids)
+    if unknown:
+        typer.echo(f"golden cites unknown reference ids: {sorted(unknown)}", err=True)
+        raise typer.Exit(code=2)
+    return score_citations(annotation, golden)
+
+
+def _cost(meta: RunMeta) -> str:
+    """Empty if the run recorded none."""
+    if meta.elapsed_s is None and not meta.usage:
+        return ""
+    return f"{meta.calls} verifier calls, {meta.elapsed_s}s; " + ", ".join(
+        f"{k}={v:g}" for k, v in meta.usage.items()
+    )
+
+
+@app.command("compare")
+def compare_command(
+    a: Annotated[list[Path], typer.Option("--a", help="annotations.json of the baseline")],
+    b: Annotated[list[Path], typer.Option("--b", help="annotations.json of the candidate")],
+    golden_json: Annotated[list[Path], typer.Option("--golden", help="golden.json")],
+    samples: Annotated[int, typer.Option(min=1, help="Bootstrap resamples")] = 2000,
+    seed: Annotated[int, typer.Option(help="Bootstrap random seed")] = 0,
+) -> None:
+    """Recall and precision of run B minus run A, with a paired bootstrap 95% interval.
+
+    Repeat --a / --b / --golden once per article, in the same order. Paragraphs are resampled
+    within each article; the interval covers which paragraphs were picked, not the differences
+    between repeated runs of the same settings.
+    """
+    if not len(a) == len(b) == len(golden_json):
+        raise typer.BadParameter("give --a, --b and --golden the same number of times")
+    runs: list[tuple[CitationReport, CitationReport]] = []
+    for path_a, path_b, path_gold in zip(a, b, golden_json, strict=True):
+        golden = _read_golden(path_gold, None)
+        both = load_annotation(path_a), load_annotation(path_b)
+        runs.append((_score(both[0], golden), _score(both[1], golden)))
+        try:
+            _echo_comparison(path_gold.parent.name, compare(runs[-1:], samples=samples, seed=seed))
+        except ValueError as exc:
+            typer.echo(f"Cannot compare {path_a} and {path_b}: {exc}", err=True)
+            raise typer.Exit(code=2) from exc
+        for side, annotation in zip("AB", both, strict=True):
+            if cost := _cost(annotation.meta):
+                typer.echo(f"  cost {side}: {cost}")
+    if len(runs) > 1:
+        _echo_comparison("ALL", compare(runs, samples=samples, seed=seed))
+
+
+FEW_PARAGRAPHS = 10  # fewer than this and resampling them says little
+
+
+def _echo_comparison(name: str, result: Comparison) -> None:
+    typer.echo(f"{name} ({result.paragraphs} paragraphs)")
+    if result.fewest < FEW_PARAGRAPHS:
+        typer.echo(f"  only {result.fewest} paragraphs in an article: intervals are unreliable")
+    for metric, diff in (("recall", result.recall), ("precision", result.precision)):
+        typer.echo(f"  {metric:<9} {_difference(diff)}")
+
+
+def _difference(d: Difference) -> str:
+    values = f"A={_three(d.a)} B={_three(d.b)}"
+    if d.delta is None:
+        return values
+    interval = "n/a" if d.low is None or d.high is None else f"[{d.low:+.3f}, {d.high:+.3f}]"
+    return f"{values} B-A={d.delta:+.3f} 95% CI {interval}"
+
+
+def _three(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.3f}"
 
 
 def _window(text: str | None) -> tuple[int, int] | None:
@@ -498,6 +614,98 @@ def _floats(text: str) -> list[float | None]:
     return [None if v.strip() == "none" else float(v) for v in text.split(",")]
 
 
+GRAPH_REFS = "R*.md"
+
+
+@app.command("graph")
+def graph_command(
+    refs: Annotated[Path, typer.Option(help=f"Reference folder; only {GRAPH_REFS} is read")],
+    out: Annotated[Path, typer.Option(help="Output JSON (networkx node-link format)")],
+    query: Annotated[
+        str | None, typer.Option(help="Also print the passages the graph finds for this statement")
+    ] = None,
+    triples: Annotated[
+        Path | None, typer.Option(help="Also add the triples.jsonl written by 'triples'")
+    ] = None,
+    top: Annotated[int, typer.Option(min=1, help="With --query: passages to print")] = 5,
+    passage_chars: Annotated[int, typer.Option(help="Size of a passage in characters")] = 800,
+    passage_overlap: Annotated[int, typer.Option(help="Overlap of neighbouring passages")] = 200,
+) -> None:
+    """Build the knowledge graph of the references (passages, terms, figures) and save it. Calls
+    no server."""
+    try:
+        references, _ = screen_references(load_references(refs, GRAPH_REFS), refs, MIN_REF_CHARS)
+        passages = [
+            (r.id, a, b)
+            for r in references
+            for a, b in passage_spans(r.text, passage_chars, passage_overlap)
+        ]
+        built = KnowledgeGraph(references, passages, read_triples(triples) if triples else ())
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(built.to_json(), ensure_ascii=False), encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Cannot build the graph: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    size = built.graph
+    typer.echo(
+        f"Wrote {out}: {len(passages)} passages, {size.number_of_nodes() - len(passages)} terms, "
+        f"{size.number_of_edges()} edges"
+    )
+    if query is None:
+        return
+    texts = {r.id: r.text for r in references}
+    typer.echo(f"Terms: {', '.join(built.terms(query)) or 'none'}")
+    ranked = sorted(built.rank(query).items(), key=lambda item: -item[1])[:top]
+    for (ref, a, b), score in ranked:
+        typer.echo(f"{score:.4f} {ref}[{a}:{b}] {' '.join(texts[ref][a:b].split())[:160]}")
+
+
+@app.command("triples")
+def triples_command(
+    refs: Annotated[Path, typer.Option(help=f"Reference folder; only {GRAPH_REFS} is read")],
+    out: Annotated[Path, typer.Option(help="Output triples.jsonl")],
+    env_file: Annotated[Path, typer.Option(help=".env containing BASE_URL, API_KEY, MODEL")] = Path(
+        ".env"
+    ),
+    model: Annotated[str | None, typer.Option(help="Model name; defaults to MODEL")] = None,
+    limit: Annotated[
+        int | None, typer.Option(min=1, help="Only the first N pieces, to try it out")
+    ] = None,
+    chunk_chars: Annotated[
+        int, typer.Option(help="Characters per piece (one request each)")
+    ] = 3000,
+    cache_dir: Annotated[Path, typer.Option(help="LLM response cache")] = DEFAULT_CACHE_DIR,
+) -> None:
+    """Let the LLM extract (subject, relation, object) triples from the references, for --triples.
+
+    One request at a time. Answers are cached, so running it again after a failure continues.
+    """
+    try:
+        client = OpenAICompatClient(model, env_file, cache=DiskCache(cache_dir / "llm.sqlite3"))
+        references, _ = screen_references(load_references(refs, GRAPH_REFS), refs, MIN_REF_CHARS)
+        result = extract(
+            references,
+            client,
+            chunk_chars=chunk_chars,
+            limit=limit,
+            on_progress=lambda msg: typer.echo(msg, err=True),
+        )
+        write_triples(result.triples, out)
+    except (LLMError, OSError, ValueError, sqlite3.Error) as exc:
+        typer.echo(f"Extraction stopped, nothing written (run again to continue): {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    usage = client.usage
+    typer.echo(
+        f"Wrote {out}: {len(result.triples)} triples from {result.pieces} pieces, "
+        f"{result.dropped} dropped (malformed, vague name, quote not in the source); "
+        f"{usage.calls} requests, {usage.cache_hits} from cache, {usage.llm_seconds:.0f}s"
+    )
+    for error in result.errors:
+        typer.echo(f"FAILED {error}", err=True)
+    if result.errors:
+        raise typer.Exit(code=1)
+
+
 @app.command()
 def probe(
     body: Annotated[Path, typer.Option(help="Body file")],
@@ -513,11 +721,25 @@ def probe(
     pad: Annotated[str, typer.Option(help="Comma-separated")] = "100",
     min_score: Annotated[str, typer.Option(help="Comma-separated; 'none' = never skip")] = "none",
     rerank: Annotated[bool, typer.Option(help="Use RERANK_MODEL if set")] = True,
+    graph: Annotated[bool, typer.Option(help="Let the knowledge graph vote, as in mark")] = False,
+    triples: Annotated[
+        Path | None,
+        typer.Option(
+            help="triples.jsonl written by 'triples', used as in mark; needs the LLM to split the "
+            "sentences"
+        ),
+    ] = None,
     cache_dir: Annotated[Path, typer.Option(help="Embedding / rerank cache")] = DEFAULT_CACHE_DIR,
 ) -> None:
     """Stages A-C without the LLM: for each retrieval setting, the share of golden
     citations the judge would see, and how many pairs and characters it would read."""
     try:
+        facts = read_triples(triples) if triples else []
+        client = (
+            OpenAICompatClient(env_file=env_file, cache=DiskCache(cache_dir / "llm.sqlite3"))
+            if facts
+            else NoLLM()
+        )
         vector_cache = DiskCache(cache_dir / "embed.sqlite3")
         embedder = OpenAICompatEmbedder(env_file=env_file, cache=vector_cache)
         reranker = make_reranker(env_file=env_file, cache=vector_cache) if rerank else None
@@ -526,7 +748,9 @@ def probe(
     except (LLMError, OSError, ValueError, KeyError, sqlite3.Error) as exc:
         typer.echo(f"Cannot set up the probe: {exc!r}", err=True)
         raise typer.Exit(code=2) from exc
-    sentences = [s for b in parse_body(load_body(body)) for s in b.sentences]
+    text = load_body(body)
+    title = article_title(text)
+    sentences = [s for b in parse_body(text) for s in b.sentences]
     typer.echo(
         f"{len(sentences)} sentences x {len(references)} references; embed {embedder.model}, "
         f"rerank {reranker.model if reranker else 'none'}"
@@ -548,7 +772,7 @@ def probe(
             raise typer.BadParameter("only top_refs and min_score accept all / none")
         try:
             verifier = RetrievalVerifier(
-                NoLLM(),
+                client,
                 embedder,
                 reranker,
                 passage_chars=chars,
@@ -558,14 +782,17 @@ def probe(
                 pad=padding,
                 min_score=threshold,
                 top_refs=n_refs,
+                graph=graph,
+                triples=facts,
+                title=title,
                 index_dir=cache_dir / "index",
             )
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
         try:
             plans, errors = verifier.plan(sentences, references)
-        except LLMError as exc:
-            typer.echo(f"Embedding failed: {exc}", err=True)
+        except (LLMError, ValueError) as exc:  # ValueError: triples of other references
+            typer.echo(f"Probe failed: {exc}", err=True)
             raise typer.Exit(code=2) from exc
         result = score_plan(plans, sentences, golden)
         typer.echo(

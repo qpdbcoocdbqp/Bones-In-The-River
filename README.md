@@ -54,6 +54,9 @@ PYTHONUTF8=1 PYTHONPATH=src python -m factcheck.cli mark \
 | `--out` | Output folder |
 | `--model`, `--base-url`, `--api-key` | Override `MODEL` / `BASE_URL` / `API_KEY` |
 | `--retrieve` / `--no-retrieve` | Default `--retrieve`: references are embedded into a cached index, each sentence recalls its best passages, and the LLM judges only those. `--no-retrieve` reads every reference in full (finds more, about 6x the tokens) |
+| `--graph` | Off by default. A knowledge graph of the references also votes on which passages the LLM reads; no extra model calls. Did not help on top of a reranker, see [docs/graph.md](docs/graph.md) |
+| `--triples` | Off by default. `triples.jsonl` written by `triples`: passages stating facts close to those of the sentence also get a vote; one more LLM call per sentence. On the one article tried, more cited passages reach the LLM but final recall and precision stay the same |
+| `--max-quotes` | Default 1: the LLM cites its best passage per sentence and reference. Higher lets it cite several; on the one article tried, precision fell (.56 to .46 with 3) and recall hardly moved |
 | `--thinking` | Let a reasoning model think first (much slower) |
 | `--no-cache` | LLM, embedding and rerank responses are cached in `out/.cache/`; this always asks the servers |
 
@@ -62,6 +65,8 @@ Retrieval tuning (`--passage-chars`, `--top-k`, `--recall-k`, `--pad`, …), `--
 The run prints its cost (calls, time, tokens), also saved in `meta` of `annotations.json`.
 
 Exit codes: `0` ok, `1` some calls failed or references were skipped (results incomplete), `2` couldn't run.
+
+`graph --refs <folder> --out graph.json --query "<statement>"` saves that graph and prints the passages it finds (no server needed; reads only `R*.md`). `triples --refs <folder> --out triples.jsonl` first lets the LLM extract (subject, relation, object) triples, one request at a time and resumable; pass the file to `graph`, `probe` or `mark` with `--triples`.
 
 ## Output
 - `annotated.md`: your article plus `[Source: id]` / `[Partial: id]` / `[No source]` after each paragraph. `[No source]` doesn't mean it's wrong.
@@ -73,6 +78,12 @@ PYTHONUTF8=1 PYTHONPATH=src python -m factcheck.cli eval \
   --annotations out/shopify/annotations.json --golden examples/shopify/golden.json
 ```
 No LLM needed. Prints recall (golden citations found / all golden citations) and precision (golden citations found / citations the system made). Found: for that very sentence, the right source and a quote (full or partial) that overlaps the golden passage; each quote counts for one citation. Sentences without a golden citation are ignored. Missed citations go to `errors.csv` with a category.
+
+`compare` prints recall and precision of run B minus run A with a paired bootstrap 95% interval (paragraphs resampled 2,000 times), plus the cost of both. Repeat `--a` / `--b` / `--golden` once per article for per-article and overall results:
+```bash
+PYTHONUTF8=1 PYTHONPATH=src python -m factcheck.cli compare   --a out/old/annotations.json --b out/new/annotations.json --golden examples/shopify/golden.json
+```
+The rerank cache is keyed by model name: when the server puts another model behind the same name, change `RERANK_CACHE_TAG` (`EMBED_CACHE_TAG` for embeddings). `RERANK_PER_PASSAGE=1` makes rerank scores reproducible and cached per passage (slower).
 
 To tune retrieval without the LLM, `probe` tries every combination of comma-separated values:
 ```bash

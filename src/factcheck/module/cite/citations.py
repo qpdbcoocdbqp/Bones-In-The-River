@@ -79,6 +79,15 @@ class CitationError:
 
 
 @dataclass
+class Tally:
+    """Counts of one paragraph."""
+
+    citations: int = 0
+    found: int = 0
+    system_citations: int = 0
+
+
+@dataclass
 class CitationReport:
     """Labeled sentences are those with a citation in golden.json; the others count nowhere.
 
@@ -94,6 +103,8 @@ class CitationReport:
     labeled: int = 0
     system_citations: int = 0
     errors: list[CitationError] = field(default_factory=list)
+    # first labeled sentence id of each paragraph that has one -> its counts (for compare)
+    paragraphs: dict[str, Tally] = field(default_factory=dict)
 
     @property
     def recall(self) -> float | None:
@@ -104,10 +115,34 @@ class CitationReport:
         return self.found / self.system_citations if self.system_citations else None
 
 
+def check_same_article(annotation: Annotation, golden: Mapping[str, GoldSentence]) -> None:
+    """ValueError if golden was labeled on another text: sentences are matched by id (p3s2), which
+    says nothing about the article. Only a run with a window may lack golden sentences."""
+    texts = {r.sentence.id: r.sentence.text for b in annotation.blocks for r in b.results}
+    differ = [
+        sid
+        for sid, gold in golden.items()
+        if gold.sentence and sid in texts and gold.sentence.split() != texts[sid].split()
+    ]
+    if differ:
+        raise ValueError(f"golden sentences differ from the checked article: {_some(differ)}")
+    missing = [sid for sid in golden if sid not in texts]
+    if missing and annotation.meta.window is None:
+        raise ValueError(
+            f"golden sentences not in the checked article: {_some(missing)} (an output of "
+            "--window from before the window was recorded has to be made again)"
+        )
+
+
+def _some(ids: Sequence[str]) -> str:
+    return ", ".join(ids[:5]) + (f" and {len(ids) - 5} more" if len(ids) > 5 else "")
+
+
 def score_citations(annotation: Annotation, golden: Mapping[str, GoldSentence]) -> CitationReport:
     """Compare every golden citation with the system output."""
     report = CitationReport()
     for block in annotation.blocks:
+        tally: Tally | None = None
         for result in block.results:
             gold = golden.get(result.sentence.id)
             if gold is None or not gold.citations:
@@ -118,6 +153,11 @@ def score_citations(annotation: Annotation, golden: Mapping[str, GoldSentence]) 
             report.citations += len(gold.citations)
             report.found += len(match)
             report.system_citations += len(cited)
+            if tally is None:
+                tally = report.paragraphs[gold.id] = Tally()
+            tally.citations += len(gold.citations)
+            tally.found += len(match)
+            tally.system_citations += len(cited)
             report.errors += [
                 _error(result, gold, c, _why_missed(c, result, cited))
                 for i, c in enumerate(gold.citations)

@@ -12,6 +12,9 @@ _NAMES = (
     "RERANK_MODEL",
     "RERANK_BASE_URL",
     "RERANK_API_KEY",
+    "EMBED_CACHE_TAG",
+    "RERANK_CACHE_TAG",
+    "RERANK_PER_PASSAGE",
 )
 
 
@@ -75,6 +78,28 @@ def test_reranker_explicit_arguments_beat_settings(env):
     assert explicit is not None
     assert explicit._url == "http://arg:9/v1/rerank"
     assert explicit._headers == {"Authorization": "Bearer arg-key"}
+
+
+def test_cache_tag_settings_reach_the_clients(env):
+    path = env(
+        "BASE_URL=http://chat:9/v1\nAPI_KEY=k\nEMBED_MODEL=e\nRERANK_MODEL=r\n"
+        "EMBED_CACHE_TAG=v2\nRERANK_CACHE_TAG=v3\nRERANK_PER_PASSAGE=1\n"
+    )
+    embedder, reranker = OpenAICompatEmbedder(env_file=path), make_reranker(env_file=path)
+    assert embedder.fingerprint == "e|tag:v2||"  # the index and the sentence vectors follow it
+    assert reranker is not None
+    assert (reranker._identity, reranker._per_passage) == (("r", "tag:v3"), True)
+
+
+def test_no_cache_tag_keeps_the_old_fingerprint(env):
+    path = env("BASE_URL=http://chat:9/v1\nAPI_KEY=k\nEMBED_MODEL=e\n")
+    assert OpenAICompatEmbedder(env_file=path).fingerprint == "e||"
+
+
+def test_bad_per_passage_setting_is_refused(env):
+    path = env("BASE_URL=http://c:9/v1\nAPI_KEY=k\nRERANK_MODEL=r\nRERANK_PER_PASSAGE=yes\n")
+    with pytest.raises(LLMError, match="RERANK_PER_PASSAGE"):
+        make_reranker(env_file=path)
 
 
 def test_reranker_model_without_endpoint_raises(env):

@@ -370,3 +370,11 @@ def test_default_asks_about_one_sentence_per_call():
     LLMVerifier(FakeClient(respond)).verify(_sentences(), Reference(id="r1", text=SOURCE))
     assert len(seen) == len(_sentences())
     assert all(len(re.findall(r"^\[p\d+s\d+\]", p, re.M)) == 1 for p in seen)
+
+
+def test_answer_without_the_results_field_is_retried_then_reported():
+    bare = json.dumps({"id": "p1s1", "quote": "x"})
+    client = FakeClient([bare, bare])
+    result = _batch20(client, retries=1).verify(_sentences(), Reference(id="r1", text=SOURCE))
+    assert len(client.prompts) == 2
+    assert len(result.errors) == 1 and "results" in result.errors[0]

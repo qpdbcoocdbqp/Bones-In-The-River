@@ -72,6 +72,11 @@ class PassageIndex:
     def __len__(self) -> int:
         return int(self.vectors.shape[0])
 
+    def passages(self) -> list[tuple[str, int, int]]:
+        """(reference id, start, end) of every passage, in index order."""
+        owners = (self.ref_ids[i] for i in self.ref_index)
+        return [(ref, int(a), int(b)) for ref, (a, b) in zip(owners, self.spans, strict=True)]
+
     def search(self, queries: Matrix, k: int) -> list[list[Hit]]:
         """The k most similar passages (over all references) for each query row, best first."""
         if not len(self):

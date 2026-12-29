@@ -6,12 +6,15 @@ sentence is judged against are the ones that own its best `recall_k` passages. T
 of every (sentence, reference) also happens here, before the first LLM call, so a server that holds
 one model at a time is not made to swap between the two. Then per (sentence, reference): the best
 few passages (plus some context) -> ONE small judge call -> the same quote check and strict recheck
-as LLMVerifier. Sentences run on a thread pool.
+as LLMVerifier. With `graph`, the knowledge graph of the references (graph.py) also votes on which
+passages are best; with `triples`, so do the facts the passages state (facts.py). Sentences run on
+a thread pool.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import math
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,24 +35,40 @@ from factcheck.module.utils.vectors import (
     unit_rows,
 )
 
+from .facts import fact_scores, split_facts
+from .graph import KnowledgeGraph, Passage
 from .index import load_or_build
 from .prompts import PROMPT_VERSION
+from .triples import Triple, check_triples
 from .verifier import JudgeItem, LLMVerifier, VerifyResult
 
 _GAP = "\n\n[...]\n\n"  # between non-adjacent excerpts; `[...]` is ignored by the quote check
 
 Span = tuple[int, int]
 
-# (recall_k, top_k) when not given. A reranker orders well enough that 5 passages per reference show
-# as many golden quotes as cosine's 16 with half the text, if it may look deeper (docs/rerank.md).
+# (recall_k, top_k) when not given. With a reranker the judge reads about half the text; fewer
+# golden quotes reach it than with cosine's 16, but about as many are cited (docs/rerank.md).
 _COSINE_DEPTH = (60, 16)
 _RERANK_DEPTH = (120, 5)
+
+_GRAPH_STARTS = 10  # best cosine hits a graph query starts from, besides the statement's terms
+_START_SHARPNESS = 20.0  # cosine .05 below the best hit: about a third of its weight
+_RANK_SMOOTHING = 30  # reciprocal rank fusion: 1 / (30 + rank)
 
 
 @dataclass(frozen=True)
 class Selection:
     ranges: list[Span] | None  # None: skipped, no passage reached min_score
     best_score: float | None  # highest rerank score; None without a reranker
+
+
+def fuse(first: Sequence[Span], *others: Sequence[Span]) -> list[Span]:
+    """Reciprocal rank fusion of orders of the same passages; on ties `first` decides."""
+    votes = dict.fromkeys(first, 0.0)
+    for order in (first, *others):
+        for i, span in enumerate(order):
+            votes[span] += 1 / (_RANK_SMOOTHING + i)
+    return sorted(first, key=lambda span: -votes[span])
 
 
 def merge_ranges(ranges: Sequence[Span]) -> list[Span]:
@@ -77,8 +96,12 @@ class RetrievalVerifier(LLMVerifier):
         pad: int = 200,
         min_score: float | None = None,
         top_refs: int | None = None,
+        graph: bool = False,
+        triples: Sequence[Triple] = (),
+        title: str = "",
         workers: int = 4,
         retries: int = 2,
+        max_quotes: int = 1,
         index_dir: Path | None = None,
     ) -> None:
         default_recall, default_top = _COSINE_DEPTH if reranker is None else _RERANK_DEPTH
@@ -93,8 +116,11 @@ class RetrievalVerifier(LLMVerifier):
             raise ValueError("workers must be at least 1")
         if top_refs is not None and top_refs < 1:
             raise ValueError("top_refs must be at least 1")
-        super().__init__(client, retries=retries)
-        self.prompt_version = f"{PROMPT_VERSION}+retrieve"
+        super().__init__(client, retries=retries, max_quotes=max_quotes)
+        self._use_graph = graph
+        self._triples = triples
+        self._title = title  # of the article; only used with triples
+        self.prompt_version = f"{PROMPT_VERSION}+{self._mode()}"
         self._embedder = embedder
         self._reranker = reranker
         self._passage_chars = passage_chars
@@ -117,15 +143,29 @@ class RetrievalVerifier(LLMVerifier):
         self._recalled: dict[tuple[str, str], list[Span]] | None = None
         # same keys -> what the judge will read, and the rerank errors met on the way
         self._selected: dict[tuple[str, str], tuple[Selection, list[str]]] = {}
+        # same keys -> scores of the recalled passages by the graph and by the facts, if used
+        self._votes: dict[tuple[str, str], list[dict[Span, float]]] = {}
+        self._split_errors: dict[tuple[str, str], str] = {}
+
+    def _mode(self) -> str:
+        used = (
+            ("graph", self._use_graph),
+            ("triples", self._triples),
+            (f"quotes{self._max_quotes}", self._max_quotes > 1),
+        )
+        return "+".join(["retrieve", *(name for name, on in used if on)])
 
     def prepare(self, sentences: Sequence[Sentence], references: Sequence[Reference]) -> None:
         """Index the references (or load the saved index), then recall and rerank the passages of
-        every sentence."""
+        every sentence. ValueError if the triples were not extracted from these references."""
+        # before any request: a wrong file must not cost one LLM call per sentence first
+        if self._triples and not check_triples(self._triples, {r.id: r.text for r in references}):
+            raise ValueError("none of the triples belongs to one of the references")
         index, self.index_loaded = load_or_build(
             references, self._embedder, self._passage_chars, self._passage_overlap, self._index_dir
         )
         self.index_size = len(index)
-        self._recalled = self._recall(sentences, index)
+        self._recalled = self._recall(sentences, index, references)
         self._selected = self._select_all(sentences, references)
 
     def _select_all(
@@ -136,27 +176,62 @@ class RetrievalVerifier(LLMVerifier):
 
         def run(item: tuple[tuple[str, str], list[Span]]) -> tuple[Selection, list[str]]:
             (sid, ref_id), passages = item
-            errors: list[str] = []
+            split_error = self._split_errors.get((sid, ref_id))
+            errors = [split_error] if split_error else []
             where = f"{ref_id}/{sid}"
-            return self.select(claims[sid], passages, texts[ref_id], where, errors), errors
+            votes = self._votes.get((sid, ref_id), [])
+            return self.select(claims[sid], passages, texts[ref_id], where, errors, votes), errors
 
         recalled = self._recalled or {}
         with ThreadPoolExecutor(max_workers=self._workers) as pool:
             return dict(zip(recalled, pool.map(run, recalled.items()), strict=True))
 
     def _recall(
-        self, sentences: Sequence[Sentence], index: PassageIndex
+        self,
+        sentences: Sequence[Sentence],
+        index: PassageIndex,
+        references: Sequence[Reference],
     ) -> dict[tuple[str, str], list[Span]]:
         recalled: dict[tuple[str, str], list[Span]] = {}
+        self._votes = {}
+        self._split_errors = {}
         if not sentences or not len(index):
             return recalled
+        by_facts, failed = self._fact_scores(sentences, index, references)
         hits = index.search(self._claim_matrix(sentences), self._recall_k)
+        graph = KnowledgeGraph(references, index.passages()) if self._use_graph else None
         for sentence, sentence_hits in zip(sentences, hits, strict=True):
-            for ref_id in self._best_refs(sentence_hits):
+            by_graph = _graph_scores(graph, sentence, sentence_hits) if graph is not None else {}
+            voters = [v for v in (by_graph, by_facts.get(sentence.id)) if v]
+            refs = self._best_refs(sentence_hits)
+            if sentence.id in failed:  # reported once, not for every reference
+                self._split_errors[sentence.id, refs[0]] = (
+                    f"{sentence.id} no triples used, sentence not split: {failed[sentence.id]}"
+                )
+            for ref_id in refs:
                 recalled[sentence.id, ref_id] = [
                     (h.start, h.end) for h in sentence_hits if h.ref_id == ref_id
                 ]
+                self._votes[sentence.id, ref_id] = [
+                    {p: v.get((ref_id, *p), 0.0) for p in recalled[sentence.id, ref_id]}
+                    for v in voters
+                ]
         return recalled
+
+    def _fact_scores(
+        self,
+        sentences: Sequence[Sentence],
+        index: PassageIndex,
+        references: Sequence[Reference],
+    ) -> tuple[dict[str, dict[Passage, float]], dict[str, str]]:
+        """(sentence id -> scores of the passages, sentence id -> why it was not split)."""
+        if not self._triples:
+            return {}, {}
+        facts, failed = split_facts(
+            sentences, self._title, self._client, workers=self._workers, retries=self._retries
+        )
+        scores = fact_scores(facts, self._triples, references, index.passages(), self._embedder)
+        return scores, failed
 
     def _best_refs(self, hits: Sequence[Hit]) -> list[str]:
         """References owning the recalled passages, best first (top_refs keeps the first N)."""
@@ -192,6 +267,7 @@ class RetrievalVerifier(LLMVerifier):
             return VerifyResult(judgements=judgements)
 
         errors: list[str] = []
+        extra: dict[str, list[Judgement]] = {}
         calls = 0
         with ThreadPoolExecutor(max_workers=self._workers) as pool:
             futures = [
@@ -201,11 +277,12 @@ class RetrievalVerifier(LLMVerifier):
                 for s in todo
             ]
             for sentence, future in zip(todo, futures, strict=True):
-                judgement, used, found_errors = future.result()
-                judgements[sentence.id] = judgement
+                (judgements[sentence.id], *more), used, found_errors = future.result()
+                if more:
+                    extra[sentence.id] = more
                 calls += used
                 errors += found_errors
-        return VerifyResult(judgements=judgements, errors=errors, calls=calls)
+        return VerifyResult(judgements=judgements, errors=errors, calls=calls, extra=extra)
 
     def plan(
         self, sentences: Sequence[Sentence], references: Sequence[Reference]
@@ -224,7 +301,7 @@ class RetrievalVerifier(LLMVerifier):
         reference: Reference,
         selection: Selection,
         rerank_errors: Sequence[str],
-    ) -> tuple[Judgement, int, list[str]]:
+    ) -> tuple[list[Judgement], int, list[str]]:
         where = f"{reference.id}/{sentence.id}"
         errors = list(rerank_errors)
         if selection.ranges is None:
@@ -235,9 +312,9 @@ class RetrievalVerifier(LLMVerifier):
                 note="No passage scored above the rerank threshold",
                 shown=[],
             )
-            return skipped, 0, errors
-        judgement, calls = self._judge_ranges(sentence, reference, selection.ranges, where, errors)
-        return judgement.model_copy(update={"shown": selection.ranges}), calls, errors
+            return [skipped], 0, errors
+        found, calls = self._judge_ranges(sentence, reference, selection.ranges, where, errors)
+        return [j.model_copy(update={"shown": selection.ranges}) for j in found], calls, errors
 
     def _judge_ranges(
         self,
@@ -246,9 +323,10 @@ class RetrievalVerifier(LLMVerifier):
         ranges: Sequence[Span],
         where: str,
         errors: list[str],
-    ) -> tuple[Judgement, int]:
-        """Judge one sentence against the selected excerpts of one reference: (judgement, LLM
-        calls). The hook subclasses replace (StagedVerifier); selection and `shown` stay here."""
+    ) -> tuple[list[Judgement], int]:
+        """Judge one sentence against the selected excerpts of one reference: (judgements, best
+        first; LLM calls). The hook subclasses replace (StagedVerifier); selection and `shown` stay
+        here."""
         text = reference.text
         source = _GAP.join(text[a:b] for a, b in ranges)
         response = self.judge([sentence], source, where, errors)
@@ -263,9 +341,9 @@ class RetrievalVerifier(LLMVerifier):
             if item.id != sentence.id:
                 errors.append(f"{where} model returned a different sentence id: {item.id}")
                 continue
-            found.append(self._locate(item, reference.id, text, ranges))
-        judgement, confirm_calls = self._resolve(sentence, reference, found, errors)
-        return judgement, 1 + confirm_calls
+            found.append(self._check(item, reference.id, text, ranges))
+        judgements, confirm_calls = self._resolve(sentence, reference, found, errors)
+        return judgements, 1 + confirm_calls
 
     def select(
         self,
@@ -274,9 +352,11 @@ class RetrievalVerifier(LLMVerifier):
         text: str,
         where: str,
         errors: list[str],
+        votes: Sequence[Mapping[Span, float]] = (),
     ) -> Selection:
         """Rerank (optional) the recalled passages of one reference (best cosine first), apply the
-        min_score skip, then pad and merge the top_k (what the judge would read)."""
+        min_score skip, fuse with the order each of `votes` gives (passages it scores the same keep
+        their order), then pad and merge the top_k (what the judge would read)."""
         scores: list[float] | None = None
         if self._reranker is not None:
             try:
@@ -291,6 +371,8 @@ class RetrievalVerifier(LLMVerifier):
                 return Selection(ranges=None, best_score=best)
             order = sorted(zip(scores, passages, strict=True), key=lambda p: p[0], reverse=True)
             ranked = [span for _, span in order]
+        if votes:
+            ranked = fuse(ranked, *(sorted(ranked, key=lambda p: -v[p]) for v in votes))
         ranges = merge_ranges(
             [
                 (max(0, a - self._pad), min(len(text), b + self._pad))
@@ -299,7 +381,13 @@ class RetrievalVerifier(LLMVerifier):
         )
         return Selection(ranges=ranges, best_score=None if scores is None else max(scores))
 
-    def _locate(self, item: JudgeItem, ref_id: str, text: str, ranges: Sequence[Span]) -> Judgement:
-        """The quote must lie inside one shown excerpt; its span is relative to the full text."""
-        attempts = [self._check(item, ref_id, text[a:b], a) for a, b in ranges]
-        return next((j for j in attempts if j.label is Label.SUPPORTED), attempts[0])
+
+def _graph_scores(
+    graph: KnowledgeGraph, sentence: Sentence, hits: Sequence[Hit]
+) -> dict[Passage, float]:
+    starts = hits[:_GRAPH_STARTS]
+    similar = {
+        (h.ref_id, h.start, h.end): math.exp((h.score - starts[0].score) * _START_SHARPNESS)
+        for h in starts
+    }
+    return graph.rank(sentence.claim, similar)

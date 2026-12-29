@@ -42,10 +42,11 @@ def load_body(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def load_references(directory: Path) -> list[Reference]:
-    """Each .txt / .md in the folder is one reference; the file name (without extension) is its id;
-    sorted by name. The title comes from the sources.json next to the folder, if any."""
-    files = sorted(p for p in directory.iterdir() if p.suffix.lower() in REFERENCE_SUFFIXES)
+def load_references(directory: Path, pattern: str = "*") -> list[Reference]:
+    """Each .txt / .md in the folder that matches `pattern` is one reference; the file name (without
+    extension) is its id; sorted by name. The title comes from the sources.json next to
+    the folder, if any."""
+    files = sorted(p for p in directory.glob(pattern) if p.suffix.lower() in REFERENCE_SUFFIXES)
     sources = load_sources(directory)
     references = [
         Reference(
@@ -57,7 +58,7 @@ def load_references(directory: Path) -> list[Reference]:
     ]
     references = [r for r in references if r.text.strip()]
     if not references:
-        raise FileNotFoundError(f"No usable .txt / .md references in {directory}")
+        raise FileNotFoundError(f"No usable .txt / .md references ({pattern}) in {directory}")
     return references
 
 
@@ -184,6 +185,7 @@ def read_golden(path: Path, refs_dir: Path) -> dict[str, GoldSentence]:
             )
         golden[row["id"]] = GoldSentence(
             id=row["id"],
+            sentence=row.get("sentence", ""),
             label=row["label"],
             single_passage_full=bool(row.get("single_passage_full")),
             citations=citations,

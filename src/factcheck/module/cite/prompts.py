@@ -39,6 +39,14 @@ justifies the match.
 Answer with one JSON object only: {"results": [{"id": "<statement id>", "quote": "<verbatim \
 excerpt of SOURCE>"}]}, or {"results": []} if no statement qualifies."""
 
+# added to JUDGE_SYSTEM when more than one quote per statement may be reported
+_SEVERAL_QUOTES = """
+
+Several passages: this SOURCE may state the facts of a statement in different places. Then give \
+one result per passage, with the same id, best passage first, at most {limit} per statement. Add \
+a passage only if it states a fact of the statement by itself; never repeat a passage or split \
+one passage into several results. One result is fine if one passage is all there is."""
+
 _JUDGE_TEMPLATE = """\
 <source>
 {source}
@@ -120,9 +128,15 @@ CONFIRM_SCHEMA: dict[str, Any] = {
 }
 
 
-def judge_schema(ids: Sequence[str]) -> dict[str, Any]:
+def judge_system(max_quotes: int = 1) -> str:
+    if max_quotes == 1:
+        return JUDGE_SYSTEM
+    return JUDGE_SYSTEM + _SEVERAL_QUOTES.format(limit=max_quotes)
+
+
+def judge_schema(ids: Sequence[str], max_quotes: int = 1) -> dict[str, Any]:
     """Only the ids of this batch can be answered, and a quote cannot run past MAX_QUOTE_CHARS."""
-    return {
+    schema: dict[str, Any] = {
         "type": "object",
         "properties": {
             "results": {
@@ -141,6 +155,9 @@ def judge_schema(ids: Sequence[str]) -> dict[str, Any]:
         "required": ["results"],
         "additionalProperties": False,
     }
+    if max_quotes > 1:
+        schema["properties"]["results"]["maxItems"] = max_quotes * len(ids)
+    return schema
 
 
 def _with_context(sentence: Sentence) -> str:

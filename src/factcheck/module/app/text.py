@@ -3,7 +3,7 @@ from __future__ import annotations
 import itertools
 import re
 import unicodedata
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from functools import lru_cache
 
 from factcheck.module.models import Block, Sentence
@@ -208,14 +208,36 @@ def locate_quote(quote: str, text: str) -> tuple[int, int] | None:
 
     Returns None if not found, too short, or found multiple times in text (cannot tell which one).
     """
+    found = _exact_spans(quote, text)
+    return found[0] if len(found) == 1 else None
+
+
+def _exact_spans(quote: str, text: str) -> list[tuple[int, int]]:
+    """Every place the quote occurs, compared as in `locate_quote`; none if it is too short."""
     folded_quote, _ = _fold(quote)
     if len(folded_quote) < MIN_QUOTE_CHARS:
-        return None
+        return []
     folded_text, index = _fold(text)
+    found: list[tuple[int, int]] = []
     pos = folded_text.find(folded_quote)
-    if pos < 0 or folded_text.find(folded_quote, pos + 1) >= 0:
-        return None
-    return index[pos], index[pos + len(folded_quote) - 1] + 1
+    while pos >= 0:
+        found.append((index[pos], index[pos + len(folded_quote) - 1] + 1))
+        pos = folded_text.find(folded_quote, pos + 1)
+    return found
+
+
+def locate_in_excerpts(
+    quote: str, text: str, excerpts: Sequence[tuple[int, int]]
+) -> tuple[int, int] | None:
+    """Range in `text` of a quote that lies inside one of the excerpts (ranges of `text`). A
+    verbatim match in any excerpt beats a fuzzy one in another. None if it is in none of them, or
+    if several places match equally well (cannot tell which one was meant)."""
+    exact = [(a + s, a + e) for a, b in excerpts for s, e in _exact_spans(quote, text[a:b])]
+    if exact:
+        return exact[0] if len(exact) == 1 else None
+    close = [(a, locate_quote_fuzzy(quote, text[a:b])) for a, b in excerpts]
+    found = [(a + span[0], a + span[1]) for a, span in close if span is not None]
+    return found[0] if len(found) == 1 else None
 
 
 # --- numbers: a figure in a statement has to be in its quote (LABELING.md: "every number") ---
@@ -246,7 +268,7 @@ _WORD_QUANTITY = re.compile(
 _NUMBER_TOLERANCE = 0.001  # 1,037 億 and 1,042 億 are different figures
 
 
-def _figures(text: str) -> set[tuple[bool, float]]:
+def figures(text: str) -> set[tuple[bool, float]]:
     """(is a percentage, value) of every figure worth checking: percentages, amounts with a
     magnitude word (億, billion, ...), and plain numbers that are not years or small counts."""
     found: set[tuple[bool, float]] = set()
@@ -270,9 +292,9 @@ def _figures(text: str) -> set[tuple[bool, float]]:
 
 def missing_figures(statement: str, quote: str) -> list[str]:
     """Figures of the statement that no figure of the quote matches (within 0.1%)."""
-    available = _figures(quote)
+    available = figures(quote)
     missing: list[str] = []
-    for is_percent, value in sorted(_figures(statement)):
+    for is_percent, value in sorted(figures(statement)):
         if not any(
             p == is_percent and abs(v - value) <= _NUMBER_TOLERANCE * max(abs(value), 1e-9)
             for p, v in available

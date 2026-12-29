@@ -20,7 +20,7 @@ import threading
 from collections.abc import Sequence
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from factcheck.module.app.text import unit_spans
 from factcheck.module.models import Judgement, Label, Reference, Sentence
@@ -103,15 +103,16 @@ class Pick(BaseModel):
 
 
 class LocateResponse(BaseModel):
-    picks: list[Any] = Field(default_factory=list)  # validated one by one: a bad pick is skipped
+    # required, like JudgeResponse.results: a missing field is a malformed answer, not an empty one
+    picks: list[Any]  # validated one by one: a bad pick is skipped
 
 
 class SplitResponse(BaseModel):
-    claims: list[str] = Field(default_factory=list)
+    claims: list[str]
 
 
 class FindResponse(BaseModel):
-    evidence: list[str] = Field(default_factory=list)
+    evidence: list[str]
 
 
 def locate_schema(units: int) -> dict[str, Any]:
@@ -210,9 +211,11 @@ class StagedVerifier(RetrievalVerifier):
 
     def __init__(self, *args: Any, split_recheck: bool = True, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        if self._max_quotes > 1:
+            raise ValueError("the staged judge cites one quote per sentence and reference")
         self._split_recheck = split_recheck  # False: the single-prompt recheck of LLMVerifier
         mode = "staged-v1" if split_recheck else "locate-only"
-        self.prompt_version = f"{PROMPT_VERSION}+{mode}+retrieve"
+        self.prompt_version = f"{PROMPT_VERSION}+{mode}+{self._mode()}"
         # sentence claim -> its split claims; shared by every reference of the run, so a sentence
         # is split once (also without the LLM cache) and always checked against the same claims
         self._split_claims: dict[tuple[str, str], list[str]] = {}
@@ -225,7 +228,7 @@ class StagedVerifier(RetrievalVerifier):
         ranges: Sequence[Span],
         where: str,
         errors: list[str],
-    ) -> tuple[Judgement, int]:
+    ) -> tuple[list[Judgement], int]:
         text = reference.text
         picks, calls = self._locate_units(sentence, text, ranges, where, errors)
         found = [
@@ -252,7 +255,7 @@ class StagedVerifier(RetrievalVerifier):
             )
             if confirmed[-1].label is Label.SUPPORTED:
                 break
-        return pick_best(sentence.id, reference.id, confirmed), calls
+        return [pick_best(sentence.id, reference.id, confirmed)], calls
 
     def _locate_units(
         self,

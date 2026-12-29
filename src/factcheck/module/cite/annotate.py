@@ -13,7 +13,7 @@ from factcheck.module.models import (
     SentenceResult,
 )
 
-from .verifier import Preparing, Verifier
+from .verifier import Preparing, Verifier, VerifyResult
 
 
 def _order(blocks: Sequence[Block]) -> Callable[[str], int]:
@@ -44,7 +44,7 @@ def annotate(
             block.sentences = [s for s in block.sentences if s.id in keep]
         blocks = [b for b in blocks if b.sentences]
     sentences = [s for block in blocks for s in block.sentences]
-    per_reference = {}
+    per_reference: dict[str, VerifyResult] = {}
     errors: list[str] = []
     calls = 0
     if isinstance(verifier, Preparing):
@@ -53,7 +53,7 @@ def annotate(
         if on_progress:
             on_progress(f"Checking {reference.id} ({len(sentences)} sentences)")
         result = verifier.verify(sentences, reference)
-        per_reference[reference.id] = result.judgements
+        per_reference[reference.id] = result
         errors += result.errors
         calls += result.calls
 
@@ -62,7 +62,12 @@ def annotate(
             block=block,
             results=[
                 SentenceResult(
-                    sentence=s, judgements=[per_reference[r.id][s.id] for r in references]
+                    sentence=s,
+                    judgements=[
+                        j
+                        for found in per_reference.values()
+                        for j in (found.judgements[s.id], *found.extra.get(s.id, ()))
+                    ],
                 )
                 for s in block.sentences
             ],
@@ -76,5 +81,6 @@ def annotate(
         calls=calls,
         errors=errors,
         elapsed_s=round(time.perf_counter() - started, 1),
+        window=window,
     )
     return Annotation(meta=meta, blocks=block_results)

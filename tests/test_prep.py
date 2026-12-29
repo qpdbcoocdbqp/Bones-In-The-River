@@ -213,3 +213,13 @@ def test_html_to_text_decodes_meta_charset_from_bytes() -> None:
 def test_youtube_id_other_hosts() -> None:
     assert youtube_id("https://www.youtube-nocookie.com/embed/abc") == "abc"
     assert youtube_id("https://music.youtube.com/watch?v=abc") == "abc"
+
+
+def test_html_to_text_keeps_the_own_text_of_a_block_around_other_blocks() -> None:
+    html = (
+        "<title>Site</title><body><ul><li>Revenue grew <b>112%</b><ul><li>Cloud up</li></ul>"
+        "overall</li></ul><div>Lead text<p>Para</p></div></body>"
+    )
+    assert html_to_text(html).split("\n\n") == [
+        "Revenue grew 112%", "Cloud up", "overall", "Lead text", "Para",
+    ]  # fmt: skip

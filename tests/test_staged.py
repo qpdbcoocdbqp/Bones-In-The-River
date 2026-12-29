@@ -1,7 +1,17 @@
 import json
 
+import pytest
+from pydantic import ValidationError
+
 from factcheck.module.app.text import parse_body, unit_spans
-from factcheck.module.cite.staged import StagedVerifier, number_units, picks_to_spans
+from factcheck.module.cite.staged import (
+    FindResponse,
+    LocateResponse,
+    SplitResponse,
+    StagedVerifier,
+    number_units,
+    picks_to_spans,
+)
 from factcheck.module.models import Label, Reference
 from tests.fakes import FakeClient
 from tests.test_retrieval import SOURCE, TARGET, FakeEmbedder
@@ -100,7 +110,7 @@ def test_staged_counts_no_locate_call_without_units():
     verifier = StagedVerifier(client, FakeEmbedder(), top_k=1, pad=50)
     sentence = next(s for b in parse_body("merchants customers brand。") for s in b.sentences)
     reference = Reference(id="r1", text=SOURCE)
-    judgement, calls = verifier._judge_ranges(sentence, reference, [(0, 0)], "r1/p1s1", [])
+    (judgement,), calls = verifier._judge_ranges(sentence, reference, [(0, 0)], "r1/p1s1", [])
     assert calls == 0 and client.prompts == []
     assert judgement.label is Label.NOT_ENOUGH_INFO
 
@@ -153,3 +163,9 @@ def test_mark_rejects_staged_without_retrieve(tmp_path):
     result = CliRunner().invoke(app, [*args, "--no-retrieve", "--staged"])
     assert result.exit_code == 2
     assert "--staged needs --retrieve" in result.output
+
+
+@pytest.mark.parametrize("answer", [LocateResponse, SplitResponse, FindResponse])
+def test_staged_answers_need_their_field(answer):
+    with pytest.raises(ValidationError):
+        answer.model_validate({})

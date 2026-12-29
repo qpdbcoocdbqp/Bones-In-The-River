@@ -1,6 +1,8 @@
 import json
 from collections import Counter
 
+import pytest
+
 from factcheck.module.cite.citations import (
     MISSED_JUDGEMENT,
     MISSED_RETRIEVAL,
@@ -8,6 +10,7 @@ from factcheck.module.cite.citations import (
     SHARED_QUOTE,
     UNLOCATED,
     WRONG_PASSAGE,
+    check_same_article,
     score_citations,
 )
 from factcheck.module.models import (
@@ -217,3 +220,21 @@ def test_unlocated_gold_quote_is_its_own_category_and_not_a_hit():
     assert _counts(report)[UNLOCATED] == 2
     assert report.found == 0
     assert _counts(report)[MISSED_RETRIEVAL] == 0
+
+
+def test_golden_of_another_text_is_refused():
+    run = _annotation(("s1", []), ("s2", []))  # the text of a sentence is its id
+    same = {sid: _full(sid).model_copy(update={"sentence": f" {sid}\n"}) for sid in ("s1", "s2")}
+    check_same_article(run, same)
+    changed = same | {"s2": same["s2"].model_copy(update={"sentence": "edited"})}
+    with pytest.raises(ValueError, match="differ from the checked article: s2"):
+        check_same_article(run, changed)
+
+
+def test_only_a_windowed_run_may_lack_golden_sentences():
+    run = _annotation(("s1", []))
+    golden = {sid: _full(sid) for sid in ("s1", "s2")}
+    with pytest.raises(ValueError, match="not in the checked article: s2"):
+        check_same_article(run, golden)
+    run.meta.window = (0, 1)
+    check_same_article(run, golden)

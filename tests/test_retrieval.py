@@ -227,3 +227,58 @@ def test_plan_shows_selection_without_calling_the_llm():
     result = score_plan(plans, sentences, golden)
     assert (result.gold_passages, result.kept, result.shown) == (1, 1, 1)
     assert result.pairs == 2  # one per sentence, after top_refs=1
+
+
+def _two_passages(verdicts: dict[str, str]):
+    """A source with two fitting passages; the judge reports both, plus an overlapping one."""
+    second = "Every brand owns its customers list."
+    text = TARGET + " " + second + " " + FILLER
+    quotes = [TARGET, second, "keep their own customers and brand"]
+
+    def reply(prompt: str) -> str:
+        if "<statements>" in prompt:
+            found = [{"id": "p1s1", "quote": q} for q in quotes] if "[p1s1]" in prompt else []
+            return json.dumps({"results": found})
+        return json.dumps({"verdict": next(v for q, v in verdicts.items() if q in prompt)})
+
+    return Reference(id="r1", text=text), reply
+
+
+@pytest.mark.parametrize(
+    ("max_quotes", "verdicts", "cited"),
+    [
+        (1, {"Merchants": "full", "": "full"}, ["Merchants"]),
+        (3, {"Merchants": "full", "": "full"}, ["Merchants", "Every"]),
+        (3, {"Merchants": "partial", "Every": "full", "": "partial"}, ["Every", "Merchants"]),
+        (3, {"Merchants": "full", "": "unrelated"}, ["Merchants"]),
+        (3, {"": "unrelated"}, []),
+    ],
+)
+def test_several_quotes_of_one_reference(max_quotes, verdicts, cited):
+    reference, reply = _two_passages(verdicts)
+    verifier = RetrievalVerifier(FakeClient(reply), FakeEmbedder(), max_quotes=max_quotes)
+    annotation = annotate("merchants customers brand。", [reference], verifier)
+    judgements = annotation.blocks[0].results[0].judgements
+    assert [j.quote.split()[0] for j in judgements if j.quote] == cited
+    assert len(judgements) == max(len(cited), 1)
+    assert all(j.shown for j in judgements)
+    assert ("+quotes3" in verifier.prompt_version) == (max_quotes == 3)
+
+
+def test_quote_is_cited_from_the_excerpt_that_states_it_verbatim():
+    line = "Merchants of the brand saw sales to customers grow twenty percent in the year 2025"
+    said = line.replace("twenty", "thirty").replace("2025", "2026")
+    text = line + ". " + FILLER + said + "."
+    client = FakeClient(
+        lambda p: json.dumps(
+            {"results": [{"id": "p1s1", "quote": said}]}
+            if "<statements>" in p
+            else {"verdict": "partial"}
+        )
+    )
+    verifier = RetrievalVerifier(client, FakeEmbedder(), top_k=2, pad=0)
+    sentences = [s for b in parse_body("merchants customers brand。") for s in b.sentences]
+    judgement = verifier.verify(sentences, Reference(id="r1", text=text)).judgements["p1s1"]
+    assert judgement.shown is not None and len(judgement.shown) == 2
+    assert judgement.quote == said
+    assert judgement.span == (text.index(said), text.index(said) + len(said))

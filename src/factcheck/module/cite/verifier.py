@@ -11,8 +11,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator, model_v
 from factcheck.module.app.text import (
     appears_in,
     chunk_spans,
-    locate_quote,
-    locate_quote_fuzzy,
+    locate_in_excerpts,
     means_nothing,
     missing_figures,
 )
@@ -22,12 +21,12 @@ from factcheck.module.utils.llm import LLMClient, LLMFormatError, LLMTransportEr
 from .prompts import (
     CONFIRM_SCHEMA,
     CONFIRM_SYSTEM,
-    JUDGE_SYSTEM,
     MAX_QUOTE_CHARS,
     PROMPT_VERSION,
     build_confirm_prompt,
     build_judge_prompt,
     judge_schema,
+    judge_system,
 )
 
 MAX_TRANSPORT_FAILURES = (
@@ -53,8 +52,8 @@ class JudgeItem(BaseModel):
 
 class JudgeResponse(BaseModel):
     # Items are not validated yet: one bad item (e.g. quote is null) must not invalidate the other
-    # valid items in the batch
-    results: list[Any] = Field(default_factory=list)
+    # valid items in the batch. Required: an answer without the field is malformed, not "no quote"
+    results: list[Any]
 
 
 class ClaimEvidence(BaseModel):
@@ -115,6 +114,8 @@ class VerifyResult:
     ]  # sentence_id -> final judgement of that sentence against this reference
     errors: list[str] = field(default_factory=list)
     calls: int = 0
+    # sentence_id -> further quotes of this reference, besides the one in `judgements`
+    extra: dict[str, list[Judgement]] = field(default_factory=dict)
 
 
 class Verifier(Protocol):
@@ -140,6 +141,20 @@ def pick_best(sentence_id: str, ref_id: str, candidates: Sequence[Judgement]) ->
     return min(candidates, key=lambda j: (_RANK[j.label], not j.note))
 
 
+def pick_several(
+    sentence_id: str, ref_id: str, candidates: Sequence[Judgement], limit: int
+) -> list[Judgement]:
+    """The best judgement first, then further ones that cite another passage (at most `limit`)."""
+    ranked = sorted(candidates, key=lambda j: _RANK[j.label])  # stable: the model's order
+    kept: list[Judgement] = []
+    for judgement in ranked:
+        if (span := judgement.span) is None or len(kept) == limit:
+            continue
+        if not any(k.span and span[0] < k.span[1] and k.span[0] < span[1] for k in kept):
+            kept.append(judgement)
+    return kept or [pick_best(sentence_id, ref_id, candidates)]
+
+
 class LLMVerifier:
     def __init__(
         self,
@@ -149,9 +164,14 @@ class LLMVerifier:
         overlap: int = 500,
         batch_size: int = 1,
         retries: int = 2,
+        max_quotes: int = 1,
     ) -> None:
+        if max_quotes < 1:
+            raise ValueError("max_quotes must be at least 1")
+        self._max_quotes = max_quotes
         self.model = client.model
-        self.prompt_version = PROMPT_VERSION
+        several = f"+quotes{max_quotes}" if max_quotes > 1 else ""
+        self.prompt_version = PROMPT_VERSION + several
         self._client = client
         self._max_chars = max_chars
         self._overlap = overlap
@@ -186,14 +206,20 @@ class LLMVerifier:
                             f"{where} model returned a sentence id not in this batch: {item.id}"
                         )
                         continue
-                    candidates[item.id].append(self._check(item, reference.id, chunk, start))
+                    candidates[item.id].append(
+                        self._check(item, reference.id, reference.text, [(start, end)])
+                    )
 
         by_id = {s.id: s for s in sentences}
-        judgements: dict[str, Judgement] = {}
+        result = VerifyResult(judgements={}, errors=errors)
         for sid, found in candidates.items():
-            judgements[sid], extra = self._resolve(by_id[sid], reference, found, errors)
-            calls += extra
-        return VerifyResult(judgements=judgements, errors=errors, calls=calls)
+            (first, *more), checks = self._resolve(by_id[sid], reference, found, errors)
+            result.judgements[sid] = first
+            if more:
+                result.extra[sid] = more
+            calls += checks
+        result.calls = calls
+        return result
 
     def _resolve(
         self,
@@ -201,19 +227,22 @@ class LLMVerifier:
         reference: Reference,
         found: Sequence[Judgement],
         errors: list[str],
-    ) -> tuple[Judgement, int]:
+    ) -> tuple[list[Judgement], int]:
         """Stage 2: strictly check supported candidates one by one until one passes. Checking only
         the first would be wrong: if it gets downgraded, a better quote in a later chunk would never
-        get a chance. Returns the final judgement and the number of check calls made."""
+        get a chance. With max_quotes > 1 every candidate is checked, since each may be cited.
+        Returns the final judgements (best first) and the number of check calls made."""
         calls = 0
         confirmed: list[Judgement] = []
         for judgement in (j for j in found if j.label is Label.SUPPORTED):
             calls += 1
             confirmed.append(self._confirm(judgement, sentence, reference.name, errors))
-            if confirmed[-1].label is Label.SUPPORTED:
+            if self._max_quotes == 1 and confirmed[-1].label is Label.SUPPORTED:
                 break
-        rest = [j for j in found if j.label is Label.NOT_ENOUGH_INFO]
-        return pick_best(sentence.id, reference.id, confirmed + rest), calls
+        everything = confirmed + [j for j in found if j.label is Label.NOT_ENOUGH_INFO]
+        if self._max_quotes == 1:
+            return [pick_best(sentence.id, reference.id, everything)], calls
+        return pick_several(sentence.id, reference.id, everything, self._max_quotes), calls
 
     def judge(
         self, sentences: Sequence[Sentence], source: str, where: str, errors: list[str]
@@ -224,8 +253,8 @@ class LLMVerifier:
             JudgeResponse,
             where,
             errors,
-            system=JUDGE_SYSTEM,
-            json_schema=judge_schema([s.id for s in sentences]),
+            system=judge_system(self._max_quotes),
+            json_schema=judge_schema([s.id for s in sentences], self._max_quotes),
         )
 
     def _call[T: BaseModel](
@@ -325,9 +354,11 @@ class LLMVerifier:
         )
 
     @staticmethod
-    def _check(item: JudgeItem, ref_id: str, chunk: str, offset: int) -> Judgement:
-        """Check the model's quote: reasonable length, actually present in the chunk and uniquely
-        locatable; otherwise downgrade."""
+    def _check(
+        item: JudgeItem, ref_id: str, text: str, shown: Sequence[tuple[int, int]]
+    ) -> Judgement:
+        """Check the model's quote: reasonable length, actually present in what it was shown
+        (ranges of the reference text) and uniquely locatable; otherwise downgrade."""
 
         def downgrade(reason: str) -> Judgement:
             return Judgement(
@@ -339,7 +370,7 @@ class LLMVerifier:
                 f"quote too long ({len(item.quote)} chars), "
                 "cannot serve as evidence for the sentence"
             )
-        span = locate_quote(item.quote, chunk) or locate_quote_fuzzy(item.quote, chunk)
+        span = locate_in_excerpts(item.quote, text, shown)
         if span is None:
             return downgrade(
                 "quote check failed (not in source, too short, "
@@ -352,7 +383,7 @@ class LLMVerifier:
             sentence_id=item.id,
             ref_id=ref_id,
             label=Label.SUPPORTED,
-            quote=chunk[start:end],
-            span=(offset + start, offset + end),
+            quote=text[start:end],
+            span=span,
             note=item.note,
         )

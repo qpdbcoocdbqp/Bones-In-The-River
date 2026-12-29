@@ -4,6 +4,7 @@ import pytest
 
 from factcheck.module.app.text import (
     chunk_spans,
+    locate_in_excerpts,
     locate_quote,
     parse_body,
     plain,
@@ -186,3 +187,24 @@ def test_missing_figures_compound_magnitudes() -> None:
 
     assert missing_figures("市值達 1.5 兆美元", "a market cap of $1.5 trillion") == []
     assert missing_figures("約 3 千萬人", "about 30 million people") == []
+
+
+def test_exact_match_in_a_later_excerpt_beats_a_fuzzy_one_before_it():
+    first = (
+        "Revenue of the cloud business grew twenty percent in the fiscal year that ended in 2025"
+    )
+    second = first.replace("twenty", "thirty").replace("2025", "2026")
+    text = f"{first}. {'filler words. ' * 20}{second}."
+    at = text.index(second)
+    excerpts = [(0, len(first) + 1), (at, len(text))]
+    assert locate_in_excerpts(second, text, excerpts) == (at, at + len(second))
+    # not verbatim anywhere: the one excerpt that is close enough
+    assert locate_in_excerpts(second.replace("2026", "2027"), text, excerpts[1:]) is not None
+
+
+def test_quote_found_in_two_excerpts_cannot_be_located():
+    line = "The studio keeps ten percent of every ticket"
+    text = f"{line}. {'filler words. ' * 20}{line}."
+    second = (text.rindex(line), len(text))
+    assert locate_in_excerpts(line, text, [(0, len(line)), second]) is None
+    assert locate_in_excerpts(line, text, [second]) == (second[0], second[0] + len(line))

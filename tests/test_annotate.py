@@ -5,8 +5,8 @@ import pytest
 
 from factcheck.module.app.render import NO_SOURCE, to_markdown
 from factcheck.module.cite.annotate import annotate
-from factcheck.module.cite.verifier import LLMVerifier
-from factcheck.module.models import Label, Reference
+from factcheck.module.cite.verifier import LLMVerifier, VerifyResult
+from factcheck.module.models import Judgement, Label, Reference
 from factcheck.module.refer.io import load_references, write_outputs
 from tests.fakes import FakeClient
 
@@ -125,3 +125,17 @@ def test_screen_references_skips_failed_downloads_and_reports_their_url(tmp_path
     assert "https://x.test/talk" in (tmp_path / "manual_refs.md").read_text(encoding="utf-8")
     write_manual_list([], tmp_path / "manual_refs.md")
     assert not (tmp_path / "manual_refs.md").exists()
+
+
+def test_window_is_recorded_so_that_scoring_knows_sentences_are_missing():
+    class Nothing:
+        model = prompt_version = "none"
+
+        def verify(self, sentences, reference):
+            none = Label.NOT_ENOUGH_INFO
+            found = {s.id: Judgement(sentence_id=s.id, ref_id="r1", label=none) for s in sentences}
+            return VerifyResult(judgements=found)
+
+    references = [Reference(id="r1", text="x")]
+    assert annotate("甲。乙。", references, Nothing(), window=(0, 1)).meta.window == (0, 1)
+    assert annotate("甲。乙。", references, Nothing()).meta.window is None

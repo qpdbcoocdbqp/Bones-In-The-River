@@ -20,6 +20,7 @@ _BLOCK_TAGS = [
     "h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "pre",
     "div", "section", "td", "th", "dd", "dt", "figcaption",
 ]  # fmt: skip
+_TEXT_HOLDERS = [*_BLOCK_TAGS, "article", "main", "body"]
 _TRANSCRIPT_LANGS = ["en", "zh-Hant", "zh-TW", "zh-Hans", "zh"]
 _YOUTUBE_HOSTS = ("youtube.com", "music.youtube.com", "youtube-nocookie.com")
 _SNIPPETS_PER_PARAGRAPH = 20
@@ -54,8 +55,9 @@ def youtube_id(url: str) -> str | None:
 
 def html_to_text(html: str | bytes, encoding: str | None = None) -> str:
     """Main text of a web page: the largest <article> / <main> element if present, else <body>;
-    one paragraph per innermost block (heading, paragraph, list item, table cell, <br>-separated
-    line). Bytes are decoded by the charset in `encoding` or in the page's own <meta> tag."""
+    one paragraph per block (heading, paragraph, list item, table cell, <br>-separated line), and
+    one for each stretch of text a block has around the blocks inside it.
+    Bytes are decoded by the charset in `encoding` or in the page's own <meta> tag."""
     soup = BeautifulSoup(
         html, "html.parser", from_encoding=encoding if isinstance(html, bytes) else None
     )
@@ -69,12 +71,20 @@ def html_to_text(html: str | bytes, encoding: str | None = None) -> str:
     # a page can hold several <article> (teaser cards) next to the real one: take the largest
     candidates = [c for c in soup.find_all(["article", "main"]) if isinstance(c, Tag)]
     root = max(candidates, key=lambda c: len(c.get_text()), default=soup.body or soup)
-    paragraphs: list[str] = []
-    for el in root.find_all(_BLOCK_TAGS):
-        if el.find(_BLOCK_TAGS):
-            continue  # only innermost blocks: a <div> around <p>s would repeat their text
-        paragraphs.extend(" ".join(line.split()) for line in el.get_text(" ").split("\n"))
-    # nested duplicates cannot occur, but identical boilerplate lines may
+    # each text belongs to its innermost block, so a <li> or <div> around other blocks keeps its
+    # own words without repeating theirs; text outside every block (e.g. <title>) is left out
+    owner: Tag | None = None
+    runs: list[list[str]] = []
+    for string in root.strings:
+        block = string.find_parent(_TEXT_HOLDERS)
+        if not isinstance(block, Tag):
+            continue
+        if block is not owner:
+            runs.append([])
+            owner = block
+        runs[-1].append(string)
+    paragraphs = [" ".join(line.split()) for run in runs for line in " ".join(run).split("\n")]
+    # identical boilerplate lines may occur
     text = "\n\n".join(dict.fromkeys(p for p in paragraphs if p))
     return text or "\n\n".join(line for line in root.get_text("\n").splitlines() if line.strip())
 
