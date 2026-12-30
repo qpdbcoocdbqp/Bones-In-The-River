@@ -15,10 +15,11 @@ from numpy.typing import NDArray
 
 from .citations import CitationReport, Tally
 
-Counts = NDArray[np.int64]  # (paragraphs, 3): found, golden citations, system citations
+# (paragraphs, 4): sentences with a source, labeled sentences, citations found, system citations
+Counts = NDArray[np.int64]
 Metric = NDArray[np.float64]
 
-_RECALL, _PRECISION = 1, 2  # column of the denominator
+_RECALL, _PRECISION = 0, 2  # column of the numerator; the denominator is the next one
 
 
 @dataclass(frozen=True)
@@ -69,15 +70,17 @@ def _aligned(a: CitationReport, b: CitationReport) -> tuple[Counts, Counts]:
     """Both runs' counts per paragraph, in the same order."""
     if not a.paragraphs:
         raise ValueError("no sentence with a golden citation in the run")
-    gold_a, gold_b = ({k: t.citations for k, t in r.paragraphs.items()} for r in (a, b))
+    gold_a, gold_b = (
+        {k: (t.labeled, t.citations) for k, t in r.paragraphs.items()} for r in (a, b)
+    )
     if gold_a != gold_b:
         raise ValueError("the two runs do not cover the same golden citations")
     return _counts(a, list(gold_a)), _counts(b, list(gold_a))
 
 
 def _counts(report: CitationReport, keys: Sequence[str]) -> Counts:
-    def row(t: Tally) -> tuple[int, int, int]:
-        return t.found, t.citations, t.system_citations
+    def row(t: Tally) -> tuple[int, int, int, int]:
+        return t.sourced, t.labeled, t.found, t.system_citations
 
     return np.array([row(report.paragraphs[k]) for k in keys], dtype=np.int64)
 
@@ -85,20 +88,20 @@ def _counts(report: CitationReport, keys: Sequence[str]) -> Counts:
 def _resample(
     pairs: Sequence[tuple[Counts, Counts]], samples: int, rng: np.random.Generator
 ) -> Counts:
-    """(samples, 2 runs, 3): total counts of each resample."""
-    total = np.zeros((samples, 2, 3), dtype=np.int64)
+    """(samples, 2 runs, 4): total counts of each resample."""
+    total = np.zeros((samples, 2, 4), dtype=np.int64)
     for a, b in pairs:
-        both = np.stack([a, b], axis=1)  # (paragraphs, 2, 3)
+        both = np.stack([a, b], axis=1)  # (paragraphs, 2, 4)
         picks = rng.integers(0, len(both), size=(samples, len(both)))
         total += both[picks].sum(axis=1)
     return total
 
 
-def _difference(total: Counts, draws: Counts, denominator: int) -> Difference:
+def _difference(total: Counts, draws: Counts, numerator: int) -> Difference:
     def ratio(counts: Counts) -> Metric:
-        below = counts[..., denominator].astype(np.float64)
+        below = counts[..., numerator + 1].astype(np.float64)
         result = np.full(below.shape, np.nan)
-        np.divide(counts[..., 0], below, out=result, where=below > 0)
+        np.divide(counts[..., numerator], below, out=result, where=below > 0)
         return result
 
     a, b = (None if np.isnan(v) else float(v) for v in ratio(total))

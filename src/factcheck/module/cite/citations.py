@@ -82,6 +82,8 @@ class CitationError:
 class Tally:
     """Counts of one paragraph."""
 
+    labeled: int = 0  # sentences with a golden citation
+    sourced: int = 0  # those with at least one golden citation found
     citations: int = 0
     found: int = 0
     system_citations: int = 0
@@ -91,16 +93,19 @@ class Tally:
 class CitationReport:
     """Labeled sentences are those with a citation in golden.json; the others count nowhere.
 
-    - recall: golden citations found / ALL golden citations (an unlocatable one counts as missed).
+    - recall: labeled sentences with a source / ALL labeled sentences. A sentence has a source if
+      at least one of its golden citations is found; finding more of them changes nothing.
       Found: a quote the system cited (full or partial) for that very sentence overlaps the
-      passage, in the same source. Matched one-to-one within the sentence: a passage golden cites
-      for several sentences has to be found for each, and a quote counts for one citation only.
+      passage, in the same source (an unlocatable citation is never found). Matched one-to-one
+      within the sentence: a passage golden cites for several sentences has to be found for each,
+      and a quote counts for one citation only.
     - precision: golden citations found / quotes the system cited for labeled sentences.
     """
 
     citations: int = 0
     found: int = 0
     labeled: int = 0
+    sourced: int = 0  # labeled sentences with at least one golden citation found
     system_citations: int = 0
     errors: list[CitationError] = field(default_factory=list)
     # first labeled sentence id of each paragraph that has one -> its counts (for compare)
@@ -108,7 +113,7 @@ class CitationReport:
 
     @property
     def recall(self) -> float | None:
-        return self.found / self.citations if self.citations else None
+        return self.sourced / self.labeled if self.labeled else None
 
     @property
     def precision(self) -> float | None:
@@ -150,11 +155,14 @@ def score_citations(annotation: Annotation, golden: Mapping[str, GoldSentence]) 
             cited = _cited(result)
             match = _match(gold.citations, cited)
             report.labeled += 1
+            report.sourced += bool(match)
             report.citations += len(gold.citations)
             report.found += len(match)
             report.system_citations += len(cited)
             if tally is None:
                 tally = report.paragraphs[gold.id] = Tally()
+            tally.labeled += 1
+            tally.sourced += bool(match)
             tally.citations += len(gold.citations)
             tally.found += len(match)
             tally.system_citations += len(cited)

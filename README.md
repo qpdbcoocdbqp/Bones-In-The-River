@@ -77,7 +77,7 @@ Exit codes: `0` ok, `1` some calls failed or references were skipped (results in
 PYTHONUTF8=1 PYTHONPATH=src python -m factcheck.cli eval \
   --annotations out/shopify/annotations.json --golden examples/shopify/golden.json
 ```
-No LLM needed. Prints recall (golden citations found / all golden citations) and precision (golden citations found / citations the system made). Found: for that very sentence, the right source and a quote (full or partial) that overlaps the golden passage; each quote counts for one citation. Sentences without a golden citation are ignored. Missed citations go to `errors.csv` with a category.
+No LLM needed. Prints recall (sentences with at least one golden citation found / all sentences with a golden citation) and precision (golden citations found / citations the system made). Found: for that very sentence, the right source and a quote (full or partial) that overlaps the golden passage; each quote counts for one citation. Sentences without a golden citation are ignored. Missed citations go to `errors.csv` with a category.
 
 `compare` prints recall and precision of run B minus run A with a paired bootstrap 95% interval (paragraphs resampled 2,000 times), plus the cost of both. Repeat `--a` / `--b` / `--golden` once per article for per-article and overall results:
 ```bash

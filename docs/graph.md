@@ -1,9 +1,48 @@
-# Knowledge graph retrieval: experiment results (2026-12-30)
+# Knowledge graph retrieval: experiment results
 
 - Baseline (original method): rerank. 120 candidate passages, top 5 per reference, `pad` 200, 1 quote per (sentence, reference).
 - Models: gemma-4-E4B (Q4) for judging and extraction, `bge` for embeddings. Only `R*.md` references are used.
 - B: article sentences are split into English facts, which are matched to the references' triples by embedding. In section 1, every "+" is fused with rerank by RRF.
 - Brackets hold the 95% bootstrap CI of the change from the baseline, not corrected for multiple comparisons. Each setting was run once.
+
+## 0. Recall per sentence
+
+Recall = sentences with at least one golden quote found / sentences with a golden quote. Precision is unchanged: golden quotes found / quotes cited. **Recall in the sections below is the old definition**: golden quotes found / all golden quotes.
+
+| coreweave + figma, 104 sentences | Recall, original `golden.json` | Change | Precision | Recall, corrected `golden.json` | Change | Precision | Change |
+|---|---|---|---|---|---|---|---|
+| rerank (baseline) | .433 (45) | | .415 | .644 (67) | | .854 (105/123) | |
+| HiRAG v1 | .452 (47) | +.019 [−.021, +.067] | .461 | .615 (64) | −.029 [−.079, +.019] | .861 (99/115) | +.007 [−.043, +.054] |
+| All claim quotes | .481 (50) | +.048 [−.009, +.108] | .276 | .692 (72) | +.048 [−.029, +.127] | .748 (157/210) | −.106 [−.170, −.045] |
+| Baseline + quotes that fully support a claim | .471 (49) | +.038 [+.009, +.075] | .339 | .712 (74) | +.067 [+.026, +.114] | .810 (141/174) | −.043 [−.081, −.009] |
+| All candidates (baseline + all claim quotes) | .500 (52) | +.067 [+.021, +.120] | .276 | .740 (77) | +.096 [+.039, +.162] | .754 (175/232) | −.099 [−.152, −.048] |
+| gemma picks up to 2 of all candidates | .385 (40) | −.048 [−.108, +.011] | .400 | .702 (73) | +.058 [−.009, +.124] | .857 (90/105) | +.003 [−.070, +.074] |
+| Opus picks up to 2 of all candidates | .452 (47) | +.019 [−.036, +.078] | .490 | .712 (74) | +.067 [−.009, +.147] | .860 (86/100) | +.006 [−.063, +.079] |
+
+Corrected on 2026-12-30 from the three human checks of section 1 (coreweave and figma only; taketwo is unchanged):
+
+| Golden quotes | Original | Added ("supports" / "partly") | Removed ("does not support") | Now | Could not be located: before → now |
+|---|---|---|---|---|---|
+| coreweave | 89 | 42 (6 / 36) | 1 | 130 | 2 → 0 |
+| figma | 72 | 75 (16 / 59) | 5 | 142 | 1 → 1 |
+
+`eval` now uses the corrected files. Section 1 was scored before the 6 removals and the 2 repaired quotes.
+
+| Recall by article, corrected `golden.json` | coreweave (58) | figma (46) |
+|---|---|---|
+| rerank (baseline) | .569 (33) | .739 (34) |
+| HiRAG v1 | .534 (31) | .717 (33) |
+| Baseline + quotes that fully support a claim | .655 (38) | .783 (36) |
+| All candidates | .707 (41) | .783 (36) |
+| gemma picks up to 2 | .690 (40) | .717 (33) |
+| Opus picks up to 2 | .707 (41) | .717 (33) |
+
+| Original `golden.json` | Recall, rerank | HiRAG v1 | Change |
+|---|---|---|---|
+| coreweave | .397 | .414 | +.017 [+.000, +.055] |
+| figma | .478 | .500 | +.022 [−.070, +.122] |
+| taketwo | .538 | .590 | +.051 [+.000, +.132] |
+| **All three** | .462 | .490 | +.028 [−.007, +.067] |
 
 ## 1. Final recall / precision (coreweave, 58 sentences, 89 golden quotes)
 
@@ -112,6 +151,129 @@ Candidates: the baseline quotes plus all claim quotes, overlapping ones merged, 
 | Sentences | 19 | 20 | 19 | 29 | 6 | 6 | 2 | 3 |
 
 Same first pick in all 3 orders: 41 of the 65 sentences with 2 or more candidates.
+
+#### Opus picking from the same candidates (blind, order 1)
+
+Opus picked for the 65 sentences with 2 or more candidates, all in one context; gemma was asked one sentence at a time. Single candidates are kept as they are.
+
+| Quotes kept | Article | Recall | Change from the baseline | Precision | Change from the baseline |
+|---|---|---|---|---|---|
+| Opus, up to 2 (primary) | coreweave | .326 (29/89) | +.045 [+.000, +.104] | .527 (29/55) | −.028 [−.151, +.113] |
+| | figma | .278 (20/72) | −.083 [−.151, −.014] | .444 (20/45) | +.111 [−.022, +.245] |
+| | **Both** | .304 (49/161) | −.012 [−.056, +.032] | .490 (49/100) | +.075 [−.011, +.167] |
+| Opus, best 1 | coreweave | .315 (28/89) | +.034 [−.012, +.086] | .609 (28/46) | +.053 [−.073, +.186] |
+| | figma | .264 (19/72) | −.097 [−.167, −.028] | .487 (19/39) | +.154 [+.015, +.295] |
+| | **Both** | .292 (47/161) | −.025 [−.067, +.019] | .553 (47/85) | +.138 [+.052, +.231] |
+
+| Opus vs gemma (both articles) | Recall | Precision |
+|---|---|---|
+| Up to 2 | +.043 [+.006, +.086] | +.090 [+.030, +.158] |
+| Best 1 | +.056 [+.021, +.094] | +.106 [+.040, +.180] |
+
+| First pick is golden | gemma | Opus | Random (expected) |
+|---|---|---|---|
+| 40 sentences with a golden quote among 2 or more candidates | 26 (65%) | 35 (88%) | 45% |
+
+The other 25 of the 65 sentences have no golden quote among their candidates. Same first pick by Opus and gemma: 41 of 65.
+
+#### Human check of the golden set (blind, one reviewer)
+
+The 30 sentences where Opus's first pick is not golden: 30 Opus quotes and 43 golden quotes, shuffled and unlabelled, with Chinese translations.
+
+| Quotes | Supports | Partly supports | Does not support | Supports or partly |
+|---|---|---|---|---|
+| Opus, coreweave | 2 | 5 | 4 | 7/11 (64%) |
+| Opus, figma | 6 | 8 | 5 | 14/19 (74%) |
+| **Opus, both** | 8 | 13 | 9 | 21/30 (70%) |
+| Golden, coreweave | 3 | 11 | 1 | 14/15 (93%) |
+| Golden, figma | 7 | 16 | 5 | 23/28 (82%) |
+| **Golden, both** | 10 | 27 | 6 | 37/43 (86%) |
+
+Opus's quote vs the best golden quote of the same sentence: better 6, same 13, worse 11.
+
+Scores of both articles with the accepted Opus quotes added to the golden set. Only Opus's quotes were reviewed, so the added quotes favour Opus: these rows do not compare the methods fairly.
+
+| Golden set | Golden quotes | Baseline, recall / precision | gemma, up to 2 | Opus, up to 2 | Opus, best 1 |
+|---|---|---|---|---|---|
+| As it is | 161 | .317 / .415 | .261 / .400 | .304 / .490 | .292 / .553 |
+| + 8 "supports" | 169 | .349 / .480 | .278 / .448 | .337 / .570 | .325 / .647 |
+| + 21 "supports" or "partly" | 182 | .363 / .537 | .308 / .533 | .385 / .700 | .374 / .800 |
+| Same, without the 6 golden quotes judged "does not support" | 176 | .369 / .528 | .318 / .533 | .398 / .700 | .386 / .800 |
+
+#### Second human check: all remaining quotes of the baseline, gemma and Opus (blind, same reviewer)
+
+83 quotes in 53 sentences that match no golden quote and were not in the first check. A quote chosen by several methods counts for each.
+
+| Chosen by | Supports | Partly supports | Does not support | Supports or partly |
+|---|---|---|---|---|
+| All | 11 | 50 | 22 | 61/83 (73%) |
+| Baseline | 9 | 31 | 15 | 40/55 (73%) |
+| gemma, up to 2 | 7 | 27 | 8 | 34/42 (81%) |
+| Opus, up to 2 | 3 | 13 | 5 | 16/21 (76%) |
+
+Scores with the accepted quotes of both checks added to the golden set (coreweave + figma). Every quote of the first five rows has now been judged or is golden. Recall is relative: it counts only the golden quotes and those the reviewed methods found.
+
+| Quotes kept | Recall, golden as it is (161) | Precision | Recall, + "supports" (180) | Precision | Recall, + "supports" or "partly" (243) | Precision |
+|---|---|---|---|---|---|---|
+| rerank (baseline) | .317 | .415 | .378 (68/180) | .553 (68/123) | .436 (106/243) | .862 (106/123) |
+| gemma, up to 2 | .261 | .400 | .300 (54/180) | .514 (54/105) | .370 (90/243) | .857 (90/105) |
+| Opus, up to 2 | .304 | .490 | .333 (60/180) | .600 (60/100) | .354 (86/243) | .860 (86/100) |
+| gemma, best 1 | .236 | .447 | .278 (50/180) | .588 (50/85) | .300 (73/243) | .859 (73/85) |
+| Opus, best 1 | .292 | .553 | .317 (57/180) | .671 (57/85) | .300 (73/243) | .859 (73/85) |
+| HiRAG v1, 10 quotes not judged | .329 | .461 | .372 (67/180) | ≥ .583 (67/115) | .387 (94/243) | ≥ .817 (94/115) |
+| All candidates, 55 quotes not judged | .398 | .276 | .461 (83/180) | ≥ .358 (83/232) | .601 (146/243) | ≥ .629 (146/232) |
+
+| Change from the baseline | Recall, + "supports" | Precision | Recall, + "supports" or "partly" | Precision |
+|---|---|---|---|---|
+| gemma, up to 2 | −.078 [−.130, −.024] | −.039 [−.117, +.041] | −.066 [−.121, −.004] | −.005 [−.076, +.061] |
+| Opus, up to 2 | −.044 [−.093, +.007] | +.047 [−.046, +.146] | −.082 [−.140, −.017] | −.002 [−.066, +.065] |
+| Opus, best 1 | −.061 [−.109, −.011] | +.118 [+.026, +.211] | −.136 [−.187, −.079] | −.003 [−.072, +.071] |
+
+| "Supports" or "partly", by article | Recall | Precision |
+|---|---|---|
+| Baseline, coreweave | .345 (41/119) | .911 (41/45) |
+| Baseline, figma | .524 (65/124) | .833 (65/78) |
+| gemma, up to 2, coreweave | .403 (48/119) | .873 (48/55) |
+| gemma, up to 2, figma | .339 (42/124) | .840 (42/50) |
+| Opus, up to 2, coreweave | .395 (47/119) | .855 (47/55) |
+| Opus, up to 2, figma | .315 (39/124) | .867 (39/45) |
+
+The scores in the other sections use the golden set as it is.
+
+#### Third human check and final scores: claim variants and HiRAG v1 (blind, same reviewer)
+
+63 more quotes in 36 sentences: 3 support, 32 partly, 28 do not (35/63 accepted, 56%). In all three checks 176 system quotes were judged: 22 support, 95 partly, 59 do not.
+
+coreweave + figma, with every accepted quote added to the golden set. "All candidates" is the baseline plus all claim quotes. Recall is relative: it counts only the golden quotes and those these methods found. Every quote cited in the table has been judged or is golden. These scores replace the ones after the first two checks.
+
+| Method | Recall, "supports" or "partly" (278) | Change | Precision | Change | F1 |
+|---|---|---|---|---|---|
+| rerank (baseline) | .381 (106/278) | | .862 (106/123) | | .529 |
+| Baseline + quotes that fully support a claim | .511 (142/278) | +.129 [+.095, +.166] | .816 (142/174) | −.046 [−.082, −.012] | .628 |
+| All claim quotes | .572 (159/278) | +.191 [+.131, +.247] | .757 (159/210) | −.105 [−.165, −.047] | .652 |
+| All candidates | .637 (177/278) | +.255 [+.201, +.308] | .763 (177/232) | −.099 [−.149, −.052] | .694 |
+| HiRAG v1 | .360 (100/278) | −.022 [−.048, +.004] | .870 (100/115) | +.008 [−.043, +.055] | .509 |
+| gemma picks up to 2 | .324 (90/278) | −.058 [−.105, −.004] | .857 (90/105) | −.005 [−.076, +.061] | .470 |
+| Opus picks up to 2 | .309 (86/278) | −.072 [−.120, −.015] | .860 (86/100) | −.002 [−.066, +.065] | .455 |
+
+| Method | Recall, "supports" only (183) | Change | Precision | Change | F1 |
+|---|---|---|---|---|---|
+| rerank (baseline) | .372 (68/183) | | .553 (68/123) | | .444 |
+| Baseline + quotes that fully support a claim | .426 (78/183) | +.055 [+.027, +.083] | .448 (78/174) | −.105 [−.159, −.058] | .437 |
+| All claim quotes | .426 (78/183) | +.055 [+.012, +.094] | .371 (78/210) | −.181 [−.252, −.118] | .397 |
+| All candidates | .464 (85/183) | +.093 [+.057, +.131] | .366 (85/232) | −.186 [−.247, −.134] | .410 |
+| HiRAG v1 | .372 (68/183) | +.000 [−.037, +.038] | .591 (68/115) | +.038 [−.024, +.107] | .456 |
+
+| "Supports" or "partly", by article | Recall, coreweave (131) | Precision | Recall, figma (147) | Precision |
+|---|---|---|---|---|
+| rerank (baseline) | .313 (41) | .911 (41/45) | .442 (65) | .833 (65/78) |
+| Baseline + quotes that fully support a claim | .466 (61) | .871 (61/70) | .551 (81) | .779 (81/104) |
+| All candidates | .573 (75) | .765 (75/98) | .694 (102) | .761 (102/134) |
+| HiRAG v1 | .282 (37) | .881 (37/42) | .429 (63) | .863 (63/73) |
+
+| Of 104 sentences | Baseline | Baseline + full | All candidates |
+|---|---|---|---|
+| With at least one usable quote ("supports" or "partly") | 68 | 74 | 77 |
 
 ### Judge model: gemma vs Opus (rerank retrieval, 20 random sentences, 29 golden quotes, 20 of them shown to the model)
 

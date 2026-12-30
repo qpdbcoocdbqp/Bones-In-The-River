@@ -472,8 +472,8 @@ def evaluate_command(
     min_precision: Annotated[float | None, typer.Option(help="Threshold: precision")] = None,
     min_recall: Annotated[float | None, typer.Option(help="Threshold: recall")] = None,
 ) -> None:
-    """Recall: golden citations found / all golden citations. Precision: golden citations
-    found / quotes the system cited. Only sentences golden.json has a citation for count.
+    """Recall: sentences with at least one golden citation found / all sentences golden.json has
+    a citation for. Precision: golden citations found / quotes the system cited for them.
     Found: the right source AND a quote that overlaps the golden passage.
 
     With thresholds, pass/fail is decided (exit code 1 on failure).
@@ -485,7 +485,8 @@ def evaluate_command(
         f"Labeled {report.labeled} sentences; model {meta.model}, prompt {meta.prompt_version}"
     )
     typer.echo(
-        f"Recall={_pct(report.recall)} ({report.found}/{report.citations} citations), "
+        f"Recall={_pct(report.recall)} "
+        f"({report.sourced}/{report.labeled} sentences with a source), "
         f"precision={_pct(report.precision)} "
         f"({report.found}/{report.system_citations} system citations)"
     )

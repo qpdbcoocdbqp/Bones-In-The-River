@@ -107,7 +107,7 @@ def test_wrong_source_counts_against_precision_and_uncited_only_against_recall()
     assert _counts(report) == {MISSED_RETRIEVAL: 1, MISSED_JUDGEMENT: 1}
 
 
-def test_recall_counts_every_citation_of_a_sentence():
+def test_one_found_citation_gives_the_sentence_a_source():
     gold = GoldSentence(
         id="s1",
         label="partial",
@@ -124,6 +124,7 @@ def test_recall_counts_every_citation_of_a_sentence():
     ]
     report = score_citations(_annotation(("s1", cited)), {"s1": gold})
     assert (report.found, report.citations) == (2, 4)
+    assert (report.sourced, report.labeled, report.recall) == (1, 1, 1.0)
     assert report.precision == 1.0  # both system quotes are right
     assert _counts(report) == {WRONG_PASSAGE: 1, UNLOCATED: 1}
 
@@ -161,6 +162,7 @@ def test_same_passage_must_be_found_for_each_sentence():
     gold = {sid: _cites(sid, (0, 10)) for sid in ("s1", "s2")}
     report = score_citations(annotation, gold)
     assert (report.found, report.citations) == (1, 2)
+    assert (report.sourced, report.labeled, report.recall) == (1, 2, 0.5)
 
 
 def test_quote_dropped_by_recheck_is_over_strict():

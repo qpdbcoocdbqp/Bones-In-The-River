@@ -21,11 +21,12 @@ from factcheck.module.models import (
 
 
 def _report(*rows: tuple[int, int, int]) -> CitationReport:
-    """One (found, golden citations, system citations) per paragraph."""
+    """One (sentences with a source, labeled sentences, system citations) per paragraph; every
+    sentence has one golden citation."""
     return CitationReport(
         paragraphs={
-            f"p{i}s1": Tally(found=f, citations=c, system_citations=s)
-            for i, (f, c, s) in enumerate(rows)
+            f"p{i}s1": Tally(labeled=n, sourced=k, citations=n, found=k, system_citations=s)
+            for i, (k, n, s) in enumerate(rows)
         }
     )
 
@@ -38,8 +39,9 @@ def test_identical_runs_differ_by_exactly_zero():
 
 
 def test_hand_computed_values_and_constant_shift():
-    # B finds exactly one more of two citations in EVERY paragraph, so every resample differs by
-    # 1/2 in recall and (one quote per paragraph, always right against never right) 1 in precision
+    # B finds a source for one more of two sentences in EVERY paragraph, so every resample differs
+    # by 1/2 in recall and (one quote per paragraph, always right against never right) by 1 in
+    # precision
     a = _report((0, 2, 1), (0, 2, 1), (0, 2, 1))
     b = _report((1, 2, 1), (1, 2, 1), (1, 2, 1))
     result = compare([(a, b)])
@@ -57,8 +59,8 @@ def test_interval_of_a_hand_enumerable_case():
     assert compare([(_report((0, 1, 1), (0, 1, 1)), _report((0, 1, 1), (1, 1, 1)))]) == result
 
 
-def test_articles_are_pooled_by_citation_and_resampled_separately():
-    # article 1: B better by one citation in each of 2 paragraphs; article 2: no change. Every
+def test_articles_are_pooled_by_sentence_and_resampled_separately():
+    # article 1: B better by one sentence in each of 2 paragraphs; article 2: no change. Every
     # article keeps its own number of paragraphs, so every resample gives the same difference.
     first = (_report((0, 1, 1), (0, 1, 1)), _report((1, 1, 1), (1, 1, 1)))
     second = (_report((1, 3, 3), (1, 3, 3)), _report((1, 3, 3), (1, 3, 3)))
@@ -66,6 +68,16 @@ def test_articles_are_pooled_by_citation_and_resampled_separately():
     assert (result.paragraphs, result.fewest) == (4, 2)
     assert (result.recall.a, result.recall.b) == (0.25, 0.5)
     assert (result.recall.low, result.recall.high) == (0.25, 0.25)
+
+
+def test_more_citations_of_a_sourced_sentence_change_precision_only():
+    def run(found: int) -> CitationReport:
+        tally = Tally(labeled=1, sourced=1, citations=3, found=found, system_citations=3)
+        return CitationReport(paragraphs={"p1s1": tally, "p2s1": tally})
+
+    result = compare([(run(1), run(3))])
+    assert (result.recall.a, result.recall.b) == (1, 1)
+    assert (result.precision.a, result.precision.b) == (1 / 3, 1)
 
 
 def test_single_paragraph_articles_have_no_interval():
@@ -120,7 +132,10 @@ def test_report_counts_per_paragraph_add_up():
         for s in ("p1s1", "p2s1")
     }
     report = score_citations(annotation, gold)
-    assert report.paragraphs == {"p1s1": Tally(1, 1, 1), "p2s1": Tally(1, 0, 0)}
+    assert report.paragraphs == {
+        "p1s1": Tally(labeled=1, sourced=1, citations=1, found=1, system_citations=1),
+        "p2s1": Tally(labeled=1, sourced=0, citations=1, found=0, system_citations=0),
+    }
 
 
 def test_compare_command_prints_articles_total_and_cost(tmp_path):

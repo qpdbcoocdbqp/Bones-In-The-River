@@ -154,7 +154,8 @@ def test_cli_eval_prints_one_recall_and_precision(tmp_path: Path):
     args = ["eval", "--annotations", str(annotations), "--golden", str(golden)]
     ok = runner.invoke(app, args)
     assert ok.exit_code == 0, ok.output
-    assert "Recall=0.50 (1/2 citations), precision=0.50 (1/2 system citations)" in ok.output
+    assert "Recall=0.50 (1/2 sentences with a source)" in ok.output
+    assert "precision=0.50 (1/2 system citations)" in ok.output
     assert ok.output.count("precision=") == 1
     assert runner.invoke(app, [*args, "--min-recall", "0.4"]).exit_code == 0
     assert runner.invoke(app, [*args, "--min-recall", "0.9"]).exit_code == 1
