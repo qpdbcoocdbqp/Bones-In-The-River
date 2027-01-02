@@ -7,8 +7,8 @@ of every (sentence, reference) also happens here, before the first LLM call, so 
 one model at a time is not made to swap between the two. Then per (sentence, reference): the best
 few passages (plus some context) -> ONE small judge call -> the same quote check and strict recheck
 as LLMVerifier. With `graph`, the knowledge graph of the references (graph.py) also votes on which
-passages are best; with `triples`, so do the facts the passages state (facts.py). Sentences run on
-a thread pool.
+passages are best; with `triples`, so do the facts the passages state (facts.py); with `graphify`,
+so does a graph built by graphify (graphify.py). Sentences run on a thread pool.
 """
 
 from __future__ import annotations
@@ -37,6 +37,7 @@ from factcheck.module.utils.vectors import (
 
 from .facts import fact_scores, split_facts
 from .graph import KnowledgeGraph, Passage
+from .graphify import GraphifyGraph
 from .index import load_or_build
 from .prompts import PROMPT_VERSION
 from .triples import Triple, check_triples
@@ -53,7 +54,14 @@ _RERANK_DEPTH = (120, 5)
 
 _GRAPH_STARTS = 10  # best cosine hits a graph query starts from, besides the statement's terms
 _START_SHARPNESS = 20.0  # cosine .05 below the best hit: about a third of its weight
+GRAPHIFY_WEIGHT = 0.05  # more only loses golden quotes (docs/graph.md, section 5)
 _RANK_SMOOTHING = 30  # reciprocal rank fusion: 1 / (30 + rank)
+
+
+@dataclass(frozen=True)
+class Vote:
+    scores: Mapping[Span, float]  # of the recalled passages of one reference
+    weight: float = 1.0  # next to the rerank (or cosine) order, which counts 1
 
 
 @dataclass(frozen=True)
@@ -62,12 +70,17 @@ class Selection:
     best_score: float | None  # highest rerank score; None without a reranker
 
 
-def fuse(first: Sequence[Span], *others: Sequence[Span]) -> list[Span]:
-    """Reciprocal rank fusion of orders of the same passages; on ties `first` decides."""
+def fuse(
+    first: Sequence[Span], *others: Sequence[Span], weights: Sequence[float] | None = None
+) -> list[Span]:
+    """Reciprocal rank fusion of orders of the same passages; on ties `first` decides. `weights`:
+    how much each of `others` counts next to `first`, which counts 1 (default: all the same)."""
     votes = dict.fromkeys(first, 0.0)
-    for order in (first, *others):
+    for order, weight in zip(
+        (first, *others), (1.0, *(weights or [1.0] * len(others))), strict=True
+    ):
         for i, span in enumerate(order):
-            votes[span] += 1 / (_RANK_SMOOTHING + i)
+            votes[span] += weight / (_RANK_SMOOTHING + i)
     return sorted(first, key=lambda span: -votes[span])
 
 
@@ -99,6 +112,9 @@ class RetrievalVerifier(LLMVerifier):
         graph: bool = False,
         triples: Sequence[Triple] = (),
         title: str = "",
+        graphify: Path | None = None,
+        graph_weight: float = 1.0,
+        graphify_weight: float = GRAPHIFY_WEIGHT,
         workers: int = 4,
         retries: int = 2,
         max_quotes: int = 1,
@@ -116,8 +132,13 @@ class RetrievalVerifier(LLMVerifier):
             raise ValueError("workers must be at least 1")
         if top_refs is not None and top_refs < 1:
             raise ValueError("top_refs must be at least 1")
+        if graph_weight < 0 or graphify_weight < 0:
+            raise ValueError("weights must not be negative")
         super().__init__(client, retries=retries, max_quotes=max_quotes)
         self._use_graph = graph
+        self._graphify = graphify  # graph.json
+        self._graph_weight = graph_weight
+        self._graphify_weight = graphify_weight
         self._triples = triples
         self._title = title  # of the article; only used with triples
         self.prompt_version = f"{PROMPT_VERSION}+{self._mode()}"
@@ -143,21 +164,23 @@ class RetrievalVerifier(LLMVerifier):
         self._recalled: dict[tuple[str, str], list[Span]] | None = None
         # same keys -> what the judge will read, and the rerank errors met on the way
         self._selected: dict[tuple[str, str], tuple[Selection, list[str]]] = {}
-        # same keys -> scores of the recalled passages by the graph and by the facts, if used
-        self._votes: dict[tuple[str, str], list[dict[Span, float]]] = {}
+        # same keys -> votes on the recalled passages by the graphs and by the facts, if used
+        self._votes: dict[tuple[str, str], list[Vote]] = {}
         self._split_errors: dict[tuple[str, str], str] = {}
 
     def _mode(self) -> str:
         used = (
-            ("graph", self._use_graph),
+            (_weighted("graph", self._graph_weight), self._use_graph),
             ("triples", self._triples),
+            (_weighted("graphify", self._graphify_weight), self._graphify),
             (f"quotes{self._max_quotes}", self._max_quotes > 1),
         )
         return "+".join(["retrieve", *(name for name, on in used if on)])
 
     def prepare(self, sentences: Sequence[Sentence], references: Sequence[Reference]) -> None:
         """Index the references (or load the saved index), then recall and rerank the passages of
-        every sentence. ValueError if the triples were not extracted from these references."""
+        every sentence. ValueError if the triples or the graphify graph are not of these
+        references."""
         # before any request: a wrong file must not cost one LLM call per sentence first
         if self._triples and not check_triples(self._triples, {r.id: r.text for r in references}):
             raise ValueError("none of the triples belongs to one of the references")
@@ -197,12 +220,28 @@ class RetrievalVerifier(LLMVerifier):
         self._split_errors = {}
         if not sentences or not len(index):
             return recalled
-        by_facts, failed = self._fact_scores(sentences, index, references)
-        hits = index.search(self._claim_matrix(sentences), self._recall_k)
         graph = KnowledgeGraph(references, index.passages()) if self._use_graph else None
-        for sentence, sentence_hits in zip(sentences, hits, strict=True):
-            by_graph = _graph_scores(graph, sentence, sentence_hits) if graph is not None else {}
-            voters = [v for v in (by_graph, by_facts.get(sentence.id)) if v]
+        concepts = (
+            GraphifyGraph(self._graphify, references, index.passages(), self._embedder)
+            if self._graphify is not None
+            else None
+        )  # before the facts: a wrong file must not cost one LLM call per sentence first
+        by_facts, failed = self._fact_scores(sentences, index, references)
+        claims = self._claim_matrix(sentences)
+        hits = index.search(claims, self._recall_k)
+        for sentence, claim, sentence_hits in zip(sentences, claims, hits, strict=True):
+            voters = [
+                (scores, weight)
+                for scores, weight in (
+                    (
+                        _graph_scores(graph, sentence, sentence_hits) if graph else {},
+                        self._graph_weight,
+                    ),
+                    (by_facts.get(sentence.id, {}), 1.0),
+                    (concepts.rank(claim) if concepts else {}, self._graphify_weight),
+                )
+                if scores
+            ]
             refs = self._best_refs(sentence_hits)
             if sentence.id in failed:  # reported once, not for every reference
                 self._split_errors[sentence.id, refs[0]] = (
@@ -213,8 +252,11 @@ class RetrievalVerifier(LLMVerifier):
                     (h.start, h.end) for h in sentence_hits if h.ref_id == ref_id
                 ]
                 self._votes[sentence.id, ref_id] = [
-                    {p: v.get((ref_id, *p), 0.0) for p in recalled[sentence.id, ref_id]}
-                    for v in voters
+                    Vote(
+                        {p: scores.get((ref_id, *p), 0.0) for p in recalled[sentence.id, ref_id]},
+                        weight,
+                    )
+                    for scores, weight in voters
                 ]
         return recalled
 
@@ -352,7 +394,7 @@ class RetrievalVerifier(LLMVerifier):
         text: str,
         where: str,
         errors: list[str],
-        votes: Sequence[Mapping[Span, float]] = (),
+        votes: Sequence[Vote] = (),
     ) -> Selection:
         """Rerank (optional) the recalled passages of one reference (best cosine first), apply the
         min_score skip, fuse with the order each of `votes` gives (passages it scores the same keep
@@ -372,7 +414,8 @@ class RetrievalVerifier(LLMVerifier):
             order = sorted(zip(scores, passages, strict=True), key=lambda p: p[0], reverse=True)
             ranked = [span for _, span in order]
         if votes:
-            ranked = fuse(ranked, *(sorted(ranked, key=lambda p: -v[p]) for v in votes))
+            orders = [sorted(ranked, key=lambda p: -v.scores[p]) for v in votes]
+            ranked = fuse(ranked, *orders, weights=[v.weight for v in votes])
         ranges = merge_ranges(
             [
                 (max(0, a - self._pad), min(len(text), b + self._pad))
@@ -380,6 +423,10 @@ class RetrievalVerifier(LLMVerifier):
             ]
         )
         return Selection(ranges=ranges, best_score=None if scores is None else max(scores))
+
+
+def _weighted(name: str, weight: float) -> str:
+    return name if weight == 1 else f"{name}{weight:g}"
 
 
 def _graph_scores(

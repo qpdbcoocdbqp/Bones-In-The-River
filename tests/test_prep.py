@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -223,3 +224,15 @@ def test_html_to_text_keeps_the_own_text_of_a_block_around_other_blocks() -> Non
     assert html_to_text(html).split("\n\n") == [
         "Revenue grew 112%", "Cloud up", "overall", "Lead text", "Para",
     ]  # fmt: skip
+
+
+def test_a_date_filled_in_by_hand_survives_another_run(tmp_path: Path) -> None:
+    clip_path, out = tmp_path / "clip.md", tmp_path / "out"
+    clip_path.write_text(CLIP, encoding="utf-8")
+    prep(clip_path, out, download=False)
+    path = out / "sources.json"
+    entries = json.loads(path.read_text(encoding="utf-8"))
+    entries[0]["as_of"] = "2026-09"
+    path.write_text(json.dumps(entries), encoding="utf-8")
+    _, results = prep(clip_path, out, download=False)
+    assert [r.as_of for r in results] == ["2026-09", ""]

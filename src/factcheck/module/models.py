@@ -18,6 +18,7 @@ class Reference(BaseModel):
     id: str
     text: str
     title: str = ""  # from sources.json; tells the recheck who speaks and what the document covers
+    as_of: str = ""  # when it was said or published: YYYY, YYYY-MM or YYYY-MM-DD; "" = unknown
 
     @property
     def name(self) -> str:
@@ -133,6 +134,8 @@ class RefResult(BaseModel):
     url: str
     file: str | None  # None when the download failed or the text was unusable
     error: str | None = None
+    # publication date; fill it in by hand when neither the text nor the title says it
+    as_of: str = Field(default="", pattern=r"^(20\d\d(-\d\d(-\d\d)?)?)?$")
 
 
 class ManualRef(BaseModel):

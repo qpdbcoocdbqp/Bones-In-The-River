@@ -117,11 +117,17 @@ class KnowledgeGraph:
                 if ref == t.ref and a < t.end and t.start < b
             }
             ends: list[str] = []
-            for name, chinese in ((t.subject, t.subject_zh), (t.object, t.object_zh)):
+            names = (
+                (t.subject, t.subject_zh, True),
+                (t.object, t.object_zh, True),
+                (t.metric, t.metric_zh, False),  # found by name, but the relation is not its own
+            )
+            for name, chinese, related in names:
                 if not (key := _entity(name)):
                     continue
                 node = _ENTITY + key
-                ends.append(node)
+                if related:
+                    ends.append(node)
                 self.graph.add_node(node, kind="entity")
                 stated.setdefault(node, set()).update(holding)
                 if len(chinese.strip()) > 1:  # one character would match by accident

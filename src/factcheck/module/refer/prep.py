@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from factcheck.module.models import ManualRef, RefResult
 
 from .fetch import FetchError, fetch_text, youtube_id
-from .io import MIN_REF_CHARS, ref_problem, write_manual_list
+from .io import MIN_REF_CHARS, load_sources, ref_problem, write_manual_list
 
 _FRONTMATTER = re.compile(r"\A---\s*\n.*?\n---[ \t]*\n", re.DOTALL)
 _REF_HEADER = re.compile(
@@ -171,6 +171,7 @@ def prep(
         # ids are positional: files of an earlier run would sit under the wrong id (or a failed one)
         for stale in refs_dir.glob("R*.md"):
             stale.unlink()
+    by_hand = {s.url: s.as_of for s in load_sources(refs_dir).values()}
     results: list[RefResult] = []
     for n, link in enumerate(clipping.refs, start=1):
         rid = ref_id(n)
@@ -204,6 +205,8 @@ def prep(
             ],
             out_dir / "manual_refs.md",
         )
+    for result in results:  # dates filled in by hand survive another run
+        result.as_of = by_hand.get(result.url, "")
     (out_dir / "sources.json").write_text(
         json.dumps([r.model_dump() for r in results], ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",

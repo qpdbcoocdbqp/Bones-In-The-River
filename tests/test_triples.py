@@ -128,3 +128,56 @@ def test_file_without_triples_is_refused(tmp_path):
     (tmp_path / "t.jsonl").write_text("\n", encoding="utf-8")
     with pytest.raises(ValueError, match="holds no triples"):
         read_triples(tmp_path / "t.jsonl")
+
+
+def test_detailed_facts_show_the_opening_and_get_a_period():
+    said = "We expect it to reach ten percent next year."
+    text = "Interview with Ann Lee of Studio X. " + FILLER + said
+    fact = _found(
+        quote=said, subject="Studio X", object="ten percent", metric="margin", time="next year"
+    )
+    client = FakeClient(lambda p: _answer(fact) if said in p else _answer())
+    reference = Reference(id="R1", text=text, as_of="2026-09")
+    result = extract([reference], client, detailed=True, chunk_chars=1500)
+    (triple,) = result.triples
+    assert (triple.as_of, triple.period) == ("2026-09", "2027")
+    assert triple.phrase == "Studio X margin keeps ten percent 2027"
+    last = client.prompts[-1]
+    assert "Ann Lee" in last.split("</opening>")[0] and "Date: 2026-09" in last
+    assert last.split("<before>\n")[1].split("\n</before>")[0] in text
+
+
+def test_plain_triples_keep_their_phrase_and_prompt():
+    client = FakeClient([_answer(_found())])
+    (triple,) = extract([Reference(id="R1", text=FACT, as_of="2026")], client).triples
+    assert triple.phrase == "The studio keeps ten percent"
+    assert "<opening>" not in client.prompts[0]
+
+
+def test_a_time_the_source_does_not_say_is_dropped():
+    client = FakeClient([_answer(_found(time="Q2 2026"))])
+    (triple,) = extract(
+        [Reference(id="R1", text=FACT, as_of="2026")], client, detailed=True
+    ).triples
+    assert (triple.time, triple.period) == ("", "")
+
+
+def test_facts_that_differ_only_in_metric_are_both_kept():
+    both = [_found(metric=m) for m in ("revenue", "backlog")]
+    client = FakeClient([_answer(*both)])
+    result = extract([Reference(id="R1", text=FACT)], client, detailed=True)
+    assert [t.metric for t in result.triples] == ["revenue", "backlog"]
+
+
+def test_time_is_found_across_a_line_break():
+    text = "The studio will keep ten percent next\nyear."
+    fact = _found(quote=text, time="next year", kind="guidance")
+    reference = Reference(id="R1", text=text, as_of="2026")
+    (triple,) = extract([reference], FakeClient([_answer(fact)]), detailed=True).triples
+    assert triple.period == "2027"
+
+
+def test_metric_is_reached_by_its_chinese_name():
+    triple = _triple(FACT, metric="gross margin", metric_zh="毛利率")
+    graph = KnowledgeGraph([Reference(id="R1", text=FACT)], [("R1", 0, len(FACT))], [triple])
+    assert "@gross margin" in graph.terms("毛利率")

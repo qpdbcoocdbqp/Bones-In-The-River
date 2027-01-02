@@ -495,3 +495,54 @@ Golden above others: share of the other passages of the same reference that the 
 | Triple summary tree | 646 → 64 → 6 |
 
 HiRAG and LeanRAG are simplified reimplementations, not the official code. The median entity description is 8 English words in v1 and 19 in v2.
+
+## 5. graphify as a vote
+
+- Graphs: [graphify](https://github.com/Graphify-Labs/graphify) 0.9.140 with gemma-4-E4B (first table) or neutrino-2 (second), thinking off, references cut into 3,000-character files so that a node points at a place in the text.
+- Setting: `bge`, 120 candidate passages of 800 characters, `pad` 200. Golden quotes fully inside the text shown to the LLM, out of 403 (coreweave 130, figma 142, taketwo 52, shopify 79). No LLM judging was run.
+- Votes are fused by weighted RRF; the reranker counts 1. Brackets: 95% bootstrap interval of the change from rerank alone, not corrected for multiple comparisons.
+
+| Weights | Top 3 | Top 5 | Top 8 | Top 16 |
+|---|---|---|---|---|
+| **rerank alone (baseline)** | 273 | 317 | 349 | 373 |
+| + graphify 1 | 213, −60 [−86, −36] | 256, −61 [−88, −37] | 303, −46 [−65, −29] | 369, −4 [−13, +5] |
+| + graphify 0.05 | 274, +1 [0, +3] | 317, 0 | 349, 0 | 374, +1 [0, +3] |
+| + `--graph` 1 | 267, −6 [−26, +13] | 312, −5 [−22, +10] | 342, −7 [−17, +2] | 380, +7 [0, +15] |
+| + `--graph` 0.25 | 278, +5 | 318, +1 | 351, +2 | 377, +4 |
+| + `--graph` 0.25 + cosine 0.05 (best on all four articles) | 280, +7 [−4, +19] | 321, +4 [−4, +12] | 350, +1 [−4, +6] | 377, +4 [0, +9] |
+| Weights chosen on the other three articles, all votes allowed | 269, −4 [−19, +10] | 316, −1 [−11, +9] | 347, −2 [−8, +3] | 377, +4 [−1, +10] |
+
+- Weights were chosen by the hits at top 3, 5 and 8 together. The best combination gives graphify 0, also with three other ways to vote: starting from the best cosine hits too, adding the neighbours' names to a concept before embedding it, and both.
+- No setting beats rerank alone at top 5 beyond chance. The cosine vote is not an option of `mark`.
+- Graph sizes (nodes / edges): coreweave 794 / 597, figma 441 / 359, taketwo 916 / 666, shopify 1,153 / 858, suno 664 / 476 (no golden set). One 315-character piece of coreweave gave no nodes.
+- Reproduce: `scripts/tune_votes.py --graphs out/graphify_gemma coreweave figma taketwo shopify`.
+
+Same pieces and prompt, graphs by neutrino-2 (`--graphs out/graphify_neutrino2`):
+
+| Weights | Top 3 | Top 5 | Top 8 | Top 16 |
+|---|---|---|---|---|
+| + graphify 1 | 193, −80 [−111, −52] | 249, −68 [−92, −46] | 305, −44 [−61, −28] | 373, 0 [−8, +8] |
+| Best on all four articles: `--graph` 0.25 + cosine 0.05, graphify 0 | 280, +7 [−4, +19] | 321, +4 [−4, +12] | 350, +1 [−4, +6] | 377, +4 [0, +9] |
+| Weights chosen on the other three articles, all votes allowed | 279, +6 [−4, +17] | 320, +3 [−5, +11] | 349, 0 [−5, +5] | 377, +4 [0, +9] |
+
+- The best weight of graphify is 0 again, also with the three other ways to vote.
+- Fewer nodes with longer names than gemma (2.9 against 2.0 words): coreweave 482 / 378, figma 285 / 221, taketwo 574 / 428, shopify 661 / 497, suno 415 / 325. Every piece gave nodes.
+
+## 6. Detailed triples (`triples --detailed`)
+
+- The LLM sees the opening of the document and the text before the piece, writes names instead of pronouns, and adds metric, time, kind and speaker. Code turns the time into a period and drops a time the quote does not contain.
+- Setting as in section 5: gemma-4-E4B, `bge`, 403 golden quotes, hits before judging. Vote next to rerank by RRF. No LLM judging was run.
+
+| Votes | Top 3 | Top 5 | Top 8 | Top 16 |
+|---|---|---|---|---|
+| **rerank alone** | 273 | 317 | 349 | 373 |
+| + detailed × 0.25 | 275, +2 [−3, +7] | 318, +1 [−4, +6] | 354, +5 [+1, +10] | 375, +2 [0, +5] |
+| + detailed × 0.5 | 275, +2 [−5, +9] | 322, +5 [−3, +13] | 355, +6 [0, +13] | 376, +3 [−1, +8] |
+| + detailed × 1 (what `--triples` does) | 278, +5 [−8, +18] | 324, +7 [−2, +16] | 352, +3 [−6, +12] | 377, +4 [−1, +10] |
+| + detailed × 2 | 257, −16 [−34, +2] | 312, −5 [−19, +8] | 345, −4 [−15, +7] | 377, +4 [−2, +11] |
+
+- Top 5 at weight 1 by article: coreweave 100 → 106, shopify 55 → 57, figma 125 → 124, taketwo 37 → 37.
+- Against the plain triples (coreweave, figma, taketwo; 324 quotes, weight 1): top 5 263 → 267, +4 [−3, +11]. Not settled either.
+- 50 facts of figma and the coreweave earnings call checked by Claude, not by a person: about 45-47 name the right subject; most errors are words of the interviewer given to the guest. 48 of 49 periods are right after the time rule was tightened on the same facts.
+- Dropped (malformed, vague name, quote not found): coreweave 7%, figma 12%, taketwo 18%, shopify 18%.
+- Reproduce: `scripts/compare_triples.py`.

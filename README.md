@@ -56,6 +56,8 @@ PYTHONUTF8=1 PYTHONPATH=src python -m factcheck.cli mark \
 | `--retrieve` / `--no-retrieve` | Default `--retrieve`: references are embedded into a cached index, each sentence recalls its best passages, and the LLM judges only those. `--no-retrieve` reads every reference in full (finds more, about 6x the tokens) |
 | `--graph` | Off by default. A knowledge graph of the references also votes on which passages the LLM reads; no extra model calls. Did not help on top of a reranker, see [docs/graph.md](docs/graph.md) |
 | `--triples` | Off by default. `triples.jsonl` written by `triples`: passages stating facts close to those of the sentence also get a vote; one more LLM call per sentence. On the one article tried, more cited passages reach the LLM but final recall and precision stay the same |
+| `--graphify` | Off by default. `graph.json` built by graphify (see below), which votes too; no extra LLM calls. Did not help: the best weight found was 0, so `--graphify-weight` defaults to 0.05 (the reranker counts 1) |
+| `--graph-weight` | Default 1. What the `--graph` vote counts next to the reranker; 0.25 did slightly better, within chance |
 | `--max-quotes` | Default 1: the LLM cites its best passage per sentence and reference. Higher lets it cite several; on the one article tried, precision fell (.56 to .46 with 3) and recall hardly moved |
 | `--thinking` | Let a reasoning model think first (much slower) |
 | `--no-cache` | LLM, embedding and rerank responses are cached in `out/.cache/`; this always asks the servers |
@@ -66,7 +68,17 @@ The run prints its cost (calls, time, tokens), also saved in `meta` of `annotati
 
 Exit codes: `0` ok, `1` some calls failed or references were skipped (results incomplete), `2` couldn't run.
 
-`graph --refs <folder> --out graph.json --query "<statement>"` saves that graph and prints the passages it finds (no server needed; reads only `R*.md`). `triples --refs <folder> --out triples.jsonl` first lets the LLM extract (subject, relation, object) triples, one request at a time and resumable; pass the file to `graph`, `probe` or `mark` with `--triples`.
+`graph --refs <folder> --out graph.json --query "<statement>"` saves that graph and prints the passages it finds (no server needed; reads only `R*.md`). `triples --refs <folder> --out triples.jsonl` first lets the LLM extract (subject, relation, object) triples, one request at a time and resumable; pass the file to `graph`, `probe` or `mark` with `--triples`. `--detailed` replaces pronouns by names and adds metric, period, kind and speaker; it was not reliably better ([docs/graph.md](docs/graph.md), section 6). Periods need the date of the reference: it is read from the heading or title, or from `as_of` (e.g. `"2026-09"`) of its entry in `sources.json`.
+
+For `--graphify`, cut the references into files that say where they come from, then let [graphify](https://github.com/Graphify-Labs/graphify) (`uv pip install "graphifyy[openai]"`) build the graph with the local model set in [.graphify/providers.json](.graphify/providers.json):
+```bash
+PYTHONUTF8=1 PYTHONPATH=src python -m factcheck.cli graphify-corpus \
+  --refs examples/figma/refs --out out/graphify_gemma/figma/corpus
+PYTHONUTF8=1 GRAPHIFY_ALLOW_LOCAL_PROVIDERS=1 GRAPHIFY_GEMMA_KEY=local \
+  graphify extract out/graphify_gemma/figma/corpus --backend gemma --no-gitignore \
+  --token-budget 800 --max-concurrency 2 --no-cluster --out out/graphify_gemma/figma
+```
+Then pass `out/graphify_gemma/figma/graphify-out/graph.json`. Run it from the project root. For neutrino-2 use `--backend neutrino2` and `GRAPHIFY_NEUTRINO_KEY=local`. `scripts/tune_votes.py` tunes the weights against the golden sets.
 
 ## Output
 - `annotated.md`: your article plus `[Source: id]` / `[Partial: id]` / `[No source]` after each paragraph. `[No source]` doesn't mean it's wrong.

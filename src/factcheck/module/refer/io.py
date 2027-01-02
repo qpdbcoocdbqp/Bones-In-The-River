@@ -4,6 +4,7 @@ import csv
 import json
 from pathlib import Path
 
+from factcheck.module.app.dates import published
 from factcheck.module.app.text import locate_quote
 from factcheck.module.models import (
     Annotation,
@@ -45,17 +46,16 @@ def load_body(path: Path) -> str:
 def load_references(directory: Path, pattern: str = "*") -> list[Reference]:
     """Each .txt / .md in the folder that matches `pattern` is one reference; the file name (without
     extension) is its id; sorted by name. The title comes from the sources.json next to
-    the folder, if any."""
+    the folder, if any; so does the date, or else from the heading of the text or the title."""
     files = sorted(p for p in directory.glob(pattern) if p.suffix.lower() in REFERENCE_SUFFIXES)
     sources = load_sources(directory)
-    references = [
-        Reference(
-            id=p.stem,
-            text=p.read_text(encoding="utf-8"),
-            title=sources[p.stem].title if p.stem in sources else "",
-        )
-        for p in files
-    ]
+    references = []
+    for p in files:
+        text = p.read_text(encoding="utf-8")
+        source = sources.get(p.stem)
+        title = source.title if source else ""
+        as_of = (source.as_of if source else "") or published(text, title)
+        references.append(Reference(id=p.stem, text=text, title=title, as_of=as_of))
     references = [r for r in references if r.text.strip()]
     if not references:
         raise FileNotFoundError(f"No usable .txt / .md references ({pattern}) in {directory}")

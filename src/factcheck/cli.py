@@ -19,9 +19,10 @@ from .module.cite.compare import Comparison, Difference, compare
 from .module.cite.evaluate import sentence_ids
 from .module.cite.facts import article_title
 from .module.cite.graph import KnowledgeGraph
+from .module.cite.graphify import write_corpus
 from .module.cite.index import passage_spans
 from .module.cite.probe import NoLLM, score_plan
-from .module.cite.retrieval import RetrievalVerifier
+from .module.cite.retrieval import GRAPHIFY_WEIGHT, RetrievalVerifier
 from .module.cite.staged import StagedVerifier
 from .module.cite.triples import extract, read_triples, write_triples
 from .module.cite.verifier import LLMVerifier, Verifier
@@ -183,6 +184,19 @@ def mark(
             "close to those of the sentence get a vote too (one more LLM call per sentence)"
         ),
     ] = None,
+    graphify: Annotated[
+        Path | None,
+        typer.Option(
+            help="With --retrieve: graph.json graphify built from the 'graphify-corpus' folder; "
+            "it votes on the passages too (no extra LLM calls)"
+        ),
+    ] = None,
+    graph_weight: Annotated[
+        float, typer.Option(min=0, help="What the --graph vote counts; the reranker counts 1")
+    ] = 1.0,
+    graphify_weight: Annotated[
+        float, typer.Option(min=0, help="What the --graphify vote counts; the reranker counts 1")
+    ] = GRAPHIFY_WEIGHT,
     max_quotes: Annotated[
         int,
         typer.Option(
@@ -219,6 +233,8 @@ def mark(
         raise typer.BadParameter("--graph needs --retrieve (the default)")
     if triples and not retrieve:
         raise typer.BadParameter("--triples needs --retrieve (the default)")
+    if graphify and not retrieve:
+        raise typer.BadParameter("--graphify needs --retrieve (the default)")
     if staged and not retrieve:
         raise typer.BadParameter("--staged needs --retrieve (the default)")
     if staged and max_quotes > 1:
@@ -263,6 +279,9 @@ def mark(
                 "graph": graph,
                 "triples": read_triples(triples) if triples else (),
                 "title": article_title(load_body(body)) if triples else "",
+                "graphify": graphify,
+                "graph_weight": graph_weight,
+                "graphify_weight": graphify_weight,
                 "workers": workers,
                 "retries": retries,
                 "max_quotes": max_quotes,
@@ -661,6 +680,22 @@ def graph_command(
         typer.echo(f"{score:.4f} {ref}[{a}:{b}] {' '.join(texts[ref][a:b].split())[:160]}")
 
 
+@app.command("graphify-corpus")
+def graphify_corpus_command(
+    refs: Annotated[Path, typer.Option(help="Reference folder")],
+    out: Annotated[Path, typer.Option(help="Output folder; must be empty or not exist")],
+) -> None:
+    """Cut the references into the small files graphify has to read for --graphify: their names say
+    which part of the reference they hold. Calls no server."""
+    try:
+        references, _ = screen_references(load_references(refs), refs, MIN_REF_CHARS)
+        written = write_corpus(references, out)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Cannot write the corpus: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(f"Wrote {written} pieces of {len(references)} references to {out}")
+
+
 @app.command("triples")
 def triples_command(
     refs: Annotated[Path, typer.Option(help=f"Reference folder; only {GRAPH_REFS} is read")],
@@ -675,6 +710,13 @@ def triples_command(
     chunk_chars: Annotated[
         int, typer.Option(help="Characters per piece (one request each)")
     ] = 3000,
+    detailed: Annotated[
+        bool,
+        typer.Option(
+            help="Trial: names instead of pronouns, plus metric, time, kind (actual / guidance / "
+            "opinion) and speaker of every fact"
+        ),
+    ] = False,
     cache_dir: Annotated[Path, typer.Option(help="LLM response cache")] = DEFAULT_CACHE_DIR,
 ) -> None:
     """Let the LLM extract (subject, relation, object) triples from the references, for --triples.
@@ -689,6 +731,7 @@ def triples_command(
             client,
             chunk_chars=chunk_chars,
             limit=limit,
+            detailed=detailed,
             on_progress=lambda msg: typer.echo(msg, err=True),
         )
         write_triples(result.triples, out)
@@ -730,6 +773,11 @@ def probe(
             "sentences"
         ),
     ] = None,
+    graphify: Annotated[
+        Path | None, typer.Option(help="graph.json built by graphify, used as in mark")
+    ] = None,
+    graph_weight: Annotated[float, typer.Option(min=0, help="As in mark")] = 1.0,
+    graphify_weight: Annotated[float, typer.Option(min=0, help="As in mark")] = GRAPHIFY_WEIGHT,
     cache_dir: Annotated[Path, typer.Option(help="Embedding / rerank cache")] = DEFAULT_CACHE_DIR,
 ) -> None:
     """Stages A-C without the LLM: for each retrieval setting, the share of golden
@@ -786,13 +834,16 @@ def probe(
                 graph=graph,
                 triples=facts,
                 title=title,
+                graphify=graphify,
+                graph_weight=graph_weight,
+                graphify_weight=graphify_weight,
                 index_dir=cache_dir / "index",
             )
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
         try:
             plans, errors = verifier.plan(sentences, references)
-        except (LLMError, ValueError) as exc:  # ValueError: triples of other references
+        except (LLMError, OSError, ValueError) as exc:  # a graph or triples of other references
             typer.echo(f"Probe failed: {exc}", err=True)
             raise typer.Exit(code=2) from exc
         result = score_plan(plans, sentences, golden)
